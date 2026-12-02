@@ -131,7 +131,7 @@ jobs:
           cat /etc/os-release | head -2; uname -r; .venv/bin/python -c "import pyarrow, sys; print(sys.version, pyarrow.__version__)"
       - name: py-spy
         run: uv pip install py-spy && .venv/bin/py-spy --version
-      - name: Hang hunt (baseline, gc, threads: 6 runs each; dump stacks of a hung run)
+      - name: "Hang hunt - baseline, gc, threads, 6 runs each, stacks of a hung run"
         run: |
           set +e
           hunt() {
