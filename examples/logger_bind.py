@@ -35,6 +35,9 @@ def example_basic_bind() -> None:
         request_logger.info("request finished", extra={"status": 200})
 
         print("  request_logger auto-attaches request_id/user to every call above")
+        # The file handler writes from the logger's listener thread: close the
+        # logger before the directory is removed under it.
+        logger.close()
     print()
 
 
@@ -56,6 +59,9 @@ def example_chained_bind() -> None:
 
         print(f"  job_logger._extra:  {job_logger._extra}")
         print(f"  task_logger._extra: {task_logger._extra} (job_id carried over)")
+        # The file handler writes from the logger's listener thread: close the
+        # logger before the directory is removed under it.
+        logger.close()
     print()
 
 
@@ -77,6 +83,9 @@ def example_bind_isolation() -> None:
 
         print(f"  logger._extra: {logger._extra} (unchanged)")
         print(f"  child._extra:  {child._extra}")
+        # The file handler writes from the logger's listener thread: close the
+        # logger before the directory is removed under it.
+        logger.close()
     print()
 
 
@@ -96,6 +105,9 @@ def example_bind_with_pii_redaction() -> None:
         session_logger.warning("suspicious request")
 
         print("  bound api_key is redacted in the log file, same as a per-call extra dict")
+        # The file handler writes from the logger's listener thread: close the
+        # logger before the directory is removed under it.
+        logger.close()
     print()
 
 

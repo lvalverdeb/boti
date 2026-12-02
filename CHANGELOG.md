@@ -10,6 +10,9 @@ under *Changed*.
 ### Added
 - `docs/LIFECYCLE_USE_CASES.md`: where `LifecycleCore` fits, by use-case group, with the feature each group relies on and the four limits that cut across them (`aclose()`-only objects, `closed` means finished not succeeded, pre-existing workers must not close their owner, the transient-state hook is for references). `tools/`: a runnable template per group, run by `tests/test_tools_run.py` (marker `tools`).
 
+### Fixed
+- `examples/logger_bind.py` could fail with *Directory not empty* on macOS: the logger's listener thread creates the log file while `TemporaryDirectory` is being removed. The example now closes each logger before leaving the directory.
+
 ## [1.3.0] - 2026-12-02
 
 ### Added
