@@ -17,8 +17,10 @@ import contextlib
 import logging
 import queue
 import sqlite3
+import tempfile
 import threading
 from collections.abc import Iterator
+from pathlib import Path
 from typing import Any
 
 from boti.core.lifecycle import LifecycleCore
@@ -48,7 +50,11 @@ class WorkerClosedConnection(SqliteConnection):
 
 
 class SqlitePool(LifecycleCore):
-    """Connections shared across threads; closing them from a worker is fine."""
+    """Connections to one database file, shared across threads.
+
+    Closing them from a worker thread is fine. (Each ``:memory:`` connection
+    would be its own database, so a pool needs a file.)
+    """
 
     def __init__(self, path: str, *, size: int = 4) -> None:
         super().__init__()
@@ -87,7 +93,7 @@ async def demo_thread_bound_connection() -> None:
 
 
 def demo_pool() -> None:
-    pool = SqlitePool(":memory:", size=2)
+    pool = SqlitePool(str(Path(tempfile.mkdtemp()) / "pool.db"), size=2)
     with pool.connection() as conn:
         conn.execute("create table hits (n)")
     threads = [threading.Thread(target=_insert, args=(pool,)) for _ in range(6)]
