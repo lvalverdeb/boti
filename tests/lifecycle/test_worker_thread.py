@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import sqlite3
 import threading
+from typing import Any
 
 import pytest
 from _under_test import LifecycleCore
@@ -16,10 +17,12 @@ class _Where(LifecycleCore):
     def __init__(self) -> None:
         self.sync_thread: int | None = None
         self.async_thread: int | None = None
+        self.async_task: asyncio.Task[Any] | None = None
         super().__init__()
 
     async def _acleanup(self) -> None:
         self.async_thread = threading.get_ident()
+        self.async_task = asyncio.current_task()
 
     def _cleanup(self) -> None:
         self.sync_thread = threading.get_ident()
@@ -29,6 +32,7 @@ async def test_sync_hooks_run_in_a_worker_thread_by_default() -> None:
     obj = _Where()
     await obj.aclose()
     assert obj.async_thread == threading.get_ident()
+    assert obj.async_task is asyncio.current_task(), "async hooks must run in the caller's task"
     assert obj.sync_thread is not None and obj.sync_thread != threading.get_ident()
 
 
