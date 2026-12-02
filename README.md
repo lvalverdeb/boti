@@ -263,6 +263,10 @@ logger.info("rows loaded=%s", 1200)
 
 Every `Logger` with the same `logger_name` shares one stdlib logger, so the level is per name. Each `Logger` still writes only to its own destinations: two instances with the same name but different `log_dir`s never receive each other's records. `logger.close()` releases a logger's file handles and its `default_logger()` registry entry — useful when a long-running process creates many short-lived named loggers.
 
+### Where `LifecycleCore` fits
+
+[`docs/LIFECYCLE_USE_CASES.md`](docs/LIFECYCLE_USE_CASES.md) lists the use cases by group (network clients, agents, files, background work, distributed coordination, telemetry, application structure, native resources, testing), the feature of the class each relies on and the limits that apply. [`tools/`](tools/README.md) holds a runnable template for each.
+
 ### Subclassing `ManagedResource`
 
 `ManagedResource` supports both synchronous and asynchronous cleanup patterns, so custom resources can expose the same lifecycle contract whether they wrap filesystems, clients, sockets, or other runtime state.

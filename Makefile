@@ -68,13 +68,13 @@ test:
 	HYPOTHESIS_PROFILE=dev uv run pytest
 
 lint:
-	uv run ruff check src/ tests/ examples/
+	uv run ruff check src/ tests/ examples/ tools/
 
 format:
-	uv run ruff format src/ tests/ examples/
+	uv run ruff format src/ tests/ examples/ tools/
 
 format-check:
-	uv run ruff format --check src/ tests/ examples/
+	uv run ruff format --check src/ tests/ examples/ tools/
 
 typecheck:
 	uv run mypy src/

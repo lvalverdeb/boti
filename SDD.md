@@ -406,7 +406,7 @@ This is correct behaviour — allowing symlinks to implicitly widen the sandbox 
 
 ## 8. Test Coverage
 
-**File-level mapping (644 tests, all pass, ruff clean, mypy strict; 7 are platform-conditional — Linux-only `openat2`/`/proc` cases, macOS-only `walk` assertions):**
+**File-level mapping (661 tests, all pass, ruff clean, mypy strict; 7 are platform-conditional — Linux-only `openat2`/`/proc` cases, macOS-only `walk` assertions):**
 
 | Test file | Tests | What it covers |
 |-----------|------:|----------------|
@@ -426,6 +426,7 @@ This is correct behaviour — allowing symlinks to implicitly widen the sandbox 
 | `test_strategies.py` | 5 | Example tests for the generators in `tests/strategies.py` (`ip_spellings`, `is_non_global`, keyword vocabulary) |
 | `test_logger_filters_props.py` | 4 | Hypothesis: secret filter |
 | `test_examples_run.py` | 33 | Every example in `examples/` runs to completion as a subprocess (marker `examples`; `profile_*` only with `BOTI_RUN_PROFILE_EXAMPLES=1`) |
+| `test_tools_run.py` | 17 | Every lifecycle template in `tools/` runs its demo (marker `tools`); `tools/README.md` lists each; `docs/LIFECYCLE_USE_CASES.md` names each and only existing ones |
 | `test_examples_index.py` | 1 | `examples/README.md` lists every example and nothing else; the run block matches the directory |
 | `test_package_boundaries.py` | 1 | `boti.core` does not import `boti_data` |
 
