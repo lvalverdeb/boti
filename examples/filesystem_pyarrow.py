@@ -49,11 +49,20 @@ def example_memory_fsspec_handler() -> None:
     print(f"  arrow_fs type: {type(arrow_fs).__name__}")
     print(f"  base_path: {base_path!r}")
 
-    # Write and read a parquet file on the in-memory filesystem
+    # Write and read a parquet file on the in-memory filesystem.
+    #
+    # Read through an opened file rather than ``pq.read_table(path, filesystem=...)``:
+    # with a ``PyFileSystem`` the dataset API behind that call can release its last
+    # reference to the filesystem on a pyarrow worker thread after the interpreter
+    # has finalised. On Python 3.13 a thread that then needs the GIL hangs forever
+    # (``PyThread_hang_thread``), and pyarrow's thread-pool shutdown waits for it, so
+    # the process never exits. Seen on Linux with pyarrow 23; a ``ParquetFile`` on an
+    # explicitly opened file keeps the filesystem reference on the main thread.
     table = pa.table({"id": [10, 20, 30], "value": [1.5, 2.5, 3.5]})
     pq.write_table(table, "/pyarrow-test/data.parquet", filesystem=arrow_fs)
 
-    restored = pq.read_table("/pyarrow-test/data.parquet", filesystem=arrow_fs)
+    with arrow_fs.open_input_file("/pyarrow-test/data.parquet") as source:
+        restored = pq.ParquetFile(source).read()
     print(f"  restored memory table: {restored}")
     print()
 
