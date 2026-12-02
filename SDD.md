@@ -406,15 +406,15 @@ This is correct behaviour — allowing symlinks to implicitly widen the sandbox 
 
 ## 8. Test Coverage
 
-**File-level mapping (495 tests, all pass, ruff clean, mypy strict; 7 are platform-conditional — Linux-only `openat2`/`/proc` cases, macOS-only `walk` assertions):**
+**File-level mapping (644 tests, all pass, ruff clean, mypy strict; 7 are platform-conditional — Linux-only `openat2`/`/proc` cases, macOS-only `walk` assertions):**
 
 | Test file | Tests | What it covers |
 |-----------|------:|----------------|
 | `test_filesystem.py` | 115 | `FilesystemConfig` validation, SSRF guard (private/reserved/mapped/legacy IPs, hostnames, parser-differential URLs, `fs_path` and `fs_options` routes, allowlist, validate-on-assignment), `FilesystemAdapter` caching/retry, `_normalize_s3_fsspec_options`, pyarrow kwargs; wrapper-backend `target_protocol`/`target_options` chains, bare `host`/`port`, `client_kwargs.base_url`; `_with_retry` re-raising permanent `OSError`s immediately |
-| `test_lifecycle.py` | 36 | `ManagedResource` init, sync/async close barrier, reentrancy across threads and tasks, context managers, pickling, finalizer warning |
+| `test_lifecycle.py` | 28 | `ManagedResource` init, sync/async close barrier, reentrancy across threads and tasks, context managers, pickling, finalizer warning |
 | `test_security.py` | 59 | `SecureResource` sandbox enforcement, traversal rejection, `extra_allowed_paths` (incl. symlink rejection without a phantom GC warning), violation log survives PII filter, env-file loading, `security.py` validators; fail-closed root (no marker → `ValueError`, finalizer detached), `find_project_root()`, boti-frame skipping, `inspect.stack(0)`; `open_secure` under every strategy the host supports (`openat2`, `walk`, `open` — modes, create/missing errors, file mode, planted symlink, final-component symlink, `..` at open, `/proc` magic link, `EAGAIN` retry), strategy selection per platform and the `BOTI_OPEN_STRATEGY` override, relative-path anchoring to the root (`..` inside/outside, no `~` expansion, relative `extra_allowed_paths`) |
 | `test_logger_filters.py` | 122 | `PIISecretFilter` against `redaction_corpus.py` (43 positive shapes × arg/extra, 8 negative shapes, end to end through file and console destinations), whole-message keyword rule and its compound/prefix edge cases, URL userinfo in messages, value-only assignment redaction, Bearer values, bytes type change, `SecretStr` passthrough, cycles through dicts/lists/objects, the same plain object twice in one record, revealing `__repr__` in a cycle, plain-object passthrough, dataclass rendering, `[UNINSPECTABLE …]` fallbacks, idempotence, scan keepalive, exception tracebacks and preformatted `exc_text`; after `close()` nothing reaches stdout/stderr/file/`lastResort` (bind clones included) and `_ClosedSink` is replaced on re-creation |
-| `test_threat_model_refs.py` | 73 | Every `tests/<file>::<test>` reference in `docs/THREAT_MODEL.md` names an existing test; each of the six component sections cites at least one |
+| `test_threat_model_refs.py` | 82 | Every `tests/<file>::<test>` reference in `docs/THREAT_MODEL.md` names an existing test; each of the six component sections cites at least one |
 | `test_logger.py` | 24 | Logger init, levels, `bind()`, extras merging and text rendering, stacklevel attribution (plain and adapter paths), multi-handler `asctime` isolation, exact-name destination routing, shared-level registry, sink routing (same name / different dirs), `close()` release, raw-stdlib routing, listener restart, log-file hardening (permissions, symlink TOCTOU), stderr fallback; closed file handler drops in-flight records |
 | `test_agent.py` | 11 | `Agent` sync/async context, `aclose` fallback to sync cleanup, idempotent close, config rejection, logger injection and verbosity, GC finalizer, use-after-close |
 | `lifecycle/` (9 files) | 120 | Self-contained `LifecycleCore` suite: hook dispatch, states, barrier across threads and loops, reentrancy, cancellation, leak warning, worker-thread switch, pickling, Hypothesis state machine of the close protocol; control run and mutation gate in `scripts/` |
@@ -425,7 +425,7 @@ This is correct behaviour — allowing symlinks to implicitly widen the sandbox 
 | `test_security_props.py` | 5 | Hypothesis: env bindings, identifiers, logger names, containment, anchoring |
 | `test_strategies.py` | 5 | Example tests for the generators in `tests/strategies.py` (`ip_spellings`, `is_non_global`, keyword vocabulary) |
 | `test_logger_filters_props.py` | 4 | Hypothesis: secret filter |
-| `test_top_level_api.py` | 4 | `boti.*` facade resolves the 5 curated names; `import boti` does **not** load `boti.core` (checked in a fresh interpreter); `boti.core` attribute resolves lazily; unknown names raise `AttributeError` |
+| `test_examples_run.py` | 33 | Every example in `examples/` runs to completion as a subprocess (marker `examples`; `profile_*` only with `BOTI_RUN_PROFILE_EXAMPLES=1`) |
 | `test_examples_index.py` | 1 | `examples/README.md` lists every example and nothing else; the run block matches the directory |
 | `test_package_boundaries.py` | 1 | `boti.core` does not import `boti_data` |
 

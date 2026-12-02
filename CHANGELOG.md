@@ -7,6 +7,8 @@ under *Changed*.
 
 ## [Unreleased]
 
+## [1.3.0] - 2026-12-02
+
 ### Added
 - `LifecycleCore.closing`: True while a `close()`/`aclose()` is running cleanup (`closed` stays False until cleanup has finished; `_assert_open()` rejects both).
 - `LifecycleCore.cleanup_in_worker_thread` class switch: set it False so `aclose()` runs the `_cleanup()` hooks inline on the calling thread, for resources bound to the thread that created them (a default `sqlite3` connection, for one).
@@ -125,7 +127,8 @@ under *Changed*.
 - SSRF guard closed against CGNAT, IPv6 ULA, `0.0.0.0`, multicast, IPv4-mapped IPv6, legacy IPv4 spellings (`127.1`, `0x7f.0.0.1`, `2130706433`), trailing dots and `*.localhost`; applied to every endpoint-bearing field; parser-differential URLs refused.
 - `PIISecretFilter` scrubs exception text.
 
-[Unreleased]: https://github.com/lvalverdeb/boti/compare/v1.2.0...HEAD
+[Unreleased]: https://github.com/lvalverdeb/boti/compare/v1.3.0...HEAD
+[1.3.0]: https://github.com/lvalverdeb/boti/compare/v1.2.0...v1.3.0
 [1.2.0]: https://github.com/lvalverdeb/boti/compare/v1.1.1...v1.2.0
 [1.1.1]: https://github.com/lvalverdeb/boti/compare/v1.1.0...v1.1.1
 [1.1.0]: https://github.com/lvalverdeb/boti/compare/v1.0.11...v1.1.0
