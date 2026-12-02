@@ -97,3 +97,44 @@ jobs:
 
       - name: Run mypy
         run: uv run mypy src/
+
+  # DIAGNOSTIC (branch only): how often does the pyarrow example hang at exit
+  # on this runner, with and without releasing the arrow filesystems before exit?
+  diag-pyarrow:
+    name: Diag pyarrow example exit (ubuntu)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5.4.2
+        with:
+          enable-cache: true
+      - run: uv python install 3.13
+      - run: uv sync --locked --group dev
+      - name: Variants
+        run: |
+          python3 - <<'PY'
+          import pathlib
+          src = pathlib.Path("examples/filesystem_pyarrow.py").read_text()
+          gc_variant = src.replace(
+              "    example_adapter_caching()\n",
+              "    example_adapter_caching()\n    import gc\n    gc.collect()\n",
+          )
+          assert gc_variant != src
+          pathlib.Path("examples/_diag_gc.py").write_text(gc_variant)
+          threads_variant = src.replace(
+              "import pyarrow as pa\n",
+              "import pyarrow as pa\npa.set_io_thread_count(1)\npa.set_cpu_count(1)\n",
+          )
+          assert threads_variant != src
+          pathlib.Path("examples/_diag_threads.py").write_text(threads_variant)
+          PY
+          cat /etc/os-release | head -2; uname -r; .venv/bin/python -c "import pyarrow, sys; print(sys.version, pyarrow.__version__)"
+      - name: Baseline x12
+        run: |
+          hung=0; for i in $(seq 1 12); do timeout -s ABRT 40 .venv/bin/python -X faulthandler examples/filesystem_pyarrow.py >/dev/null 2>err.txt; rc=$?; if [ $rc -ne 0 ]; then hung=$((hung+1)); echo "run $i exit $rc; stderr tail:"; tail -15 err.txt; fi; done; echo "BASELINE hung $hung / 12"
+      - name: gc.collect before exit x12
+        run: |
+          hung=0; for i in $(seq 1 12); do timeout -s ABRT 40 .venv/bin/python -X faulthandler examples/_diag_gc.py >/dev/null 2>err.txt; rc=$?; if [ $rc -ne 0 ]; then hung=$((hung+1)); echo "run $i exit $rc; stderr tail:"; tail -15 err.txt; fi; done; echo "GC hung $hung / 12"
+      - name: single io/cpu thread x12
+        run: |
+          hung=0; for i in $(seq 1 12); do timeout -s ABRT 40 .venv/bin/python -X faulthandler examples/_diag_threads.py >/dev/null 2>err.txt; rc=$?; if [ $rc -ne 0 ]; then hung=$((hung+1)); echo "run $i exit $rc; stderr tail:"; tail -15 err.txt; fi; done; echo "THREADS hung $hung / 12"
