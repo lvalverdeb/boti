@@ -42,6 +42,13 @@ def test_example_runs_cleanly(example: Path) -> None:
         try:
             out, err = proc.communicate(timeout=60)
         except subprocess.TimeoutExpired:
+            state = f"child poll={proc.poll()} pid={proc.pid}"
+            ps = subprocess.run(
+                ["ps", "-eo", "pid,ppid,etime,stat,args", "--forest"],
+                capture_output=True,
+                text=True,
+                check=False,
+            ).stdout
             proc.send_signal(signal.SIGABRT)
             try:
                 out, err = proc.communicate(timeout=30)
@@ -49,7 +56,8 @@ def test_example_runs_cleanly(example: Path) -> None:
                 proc.kill()
                 out, err = proc.communicate()
             pytest.fail(
-                f"{example.name} hung; stacks:\n{out[-2000:]}\n--- stderr ---\n{err[-6000:]}"
+                f"{example.name} hung; {state}\n--- ps ---\n{ps[-6000:]}\n--- stdout ---\n"
+                f"{out[-800:]}\n--- stderr ---\n{err[-4000:]}"
             )
     tail = "\n".join((out + err).splitlines()[-30:])
     assert proc.returncode == 0, f"{example.name} exited {proc.returncode}:\n{tail}"
