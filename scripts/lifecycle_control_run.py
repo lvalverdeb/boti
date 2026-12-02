@@ -42,16 +42,30 @@ EXISTING = [
 BASE_ARGS = ["-p", "no:cacheprovider", "-q", "--no-header"]
 
 
+def git_show(rev: str, path: str) -> str | None:
+    proc = subprocess.run(
+        ["git", "show", f"{rev}:{path}"], cwd=ROOT, capture_output=True, text=True, check=False
+    )
+    return proc.stdout if proc.returncode == 0 else None
+
+
 def extract(rev: str, into: Path) -> Path:
-    source = subprocess.run(
-        ["git", "show", f"{rev}:src/boti/core/lifecycle.py"],
-        cwd=ROOT,
-        check=True,
-        capture_output=True,
-        text=True,
-    ).stdout
+    """Write the revision's ``lifecycle.py`` and, next to it, ``lifecycle_pickle.py``.
+
+    ``tests/lifecycle/_under_test.py`` takes the pickle mixin from the file next to
+    a file-loaded core, falling back to the installed boti. Revisions older than the
+    mixin get the current one, so the suite also loads where boti is not installed.
+    """
+    core = git_show(rev, "src/boti/core/lifecycle.py")
+    if core is None:
+        sys.exit(f"no src/boti/core/lifecycle.py at {rev}")
+    pickle_mixin = git_show(rev, "src/boti/core/lifecycle_pickle.py") or git_show(
+        "HEAD", "src/boti/core/lifecycle_pickle.py"
+    )
     path = into / "lifecycle_control.py"
-    path.write_text(source)
+    path.write_text(core)
+    if pickle_mixin is not None:
+        (into / "lifecycle_pickle.py").write_text(pickle_mixin)
     return path
 
 
@@ -121,8 +135,14 @@ def main() -> int:
             return 0
 
         env["BOTI_LIFECYCLE_IMPL"] = str(control)
+        # The suite is self-contained; cutting conftest discovery at its directory
+        # keeps tests/conftest.py (which imports boti) out of interpreters that only
+        # have the test tools installed.
+        extra = [f"--confcutdir={NEW_SUITE[0]}"]
         selection = [] if options.all else ["-m", "defect"]
-        results = run_all(collect(NEW_SUITE, selection, env), [], env, options.timeout)
+        results = run_all(
+            collect(NEW_SUITE, [*extra, *selection], env), extra, env, options.timeout
+        )
         title = "whole suite" if options.all else "defect-marked tests"
         print(f"\n== {title} against {options.rev}: {dict(Counter(results.values()))}")
         if options.all:
