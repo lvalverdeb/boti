@@ -27,13 +27,29 @@ pytestmark = pytest.mark.examples
 def test_example_runs_cleanly(example: Path) -> None:
     if example.name.startswith("profile_") and not RUN_PROFILES:
         pytest.skip("benchmark; set BOTI_RUN_PROFILE_EXAMPLES=1 to run it")
-    proc = subprocess.run(
+    # DIAGNOSTIC (branch only): dump every thread's stack if the example hangs.
+    import signal
+
+    env = dict(os.environ, PYTHONFAULTHANDLER="1")
+    with subprocess.Popen(
         [sys.executable, str(example)],
         cwd=ROOT,
-        capture_output=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
         text=True,
-        timeout=120,
-        check=False,
-    )
-    tail = "\n".join((proc.stdout + proc.stderr).splitlines()[-30:])
+        env=env,
+    ) as proc:
+        try:
+            out, err = proc.communicate(timeout=60)
+        except subprocess.TimeoutExpired:
+            proc.send_signal(signal.SIGABRT)
+            try:
+                out, err = proc.communicate(timeout=30)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                out, err = proc.communicate()
+            pytest.fail(
+                f"{example.name} hung; stacks:\n{out[-2000:]}\n--- stderr ---\n{err[-6000:]}"
+            )
+    tail = "\n".join((out + err).splitlines()[-30:])
     assert proc.returncode == 0, f"{example.name} exited {proc.returncode}:\n{tail}"
