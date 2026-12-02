@@ -11,12 +11,16 @@ python examples/resource_error_recovery.py  # Cleanup-failure suppression vs pro
 
 # ── Composable lifecycle mixins (LifecycleCore/FsspecMixin/PickleSecurityMixin) ──
 python examples/lifecycle_core_standalone.py       # LifecycleCore alone: close barrier, GC warning
+python examples/lifecycle_hooks_and_cancellation.py # Hook dispatch along the MRO, closing flag, wait_for/cancel,
+                                                    #   thread-bound resources, cross-loop aclose(), leak routing
 python examples/fsspec_mixin_standalone.py         # FsspecMixin alone: lazy fs, single-flight init
 python examples/pickle_security_mixin_standalone.py # PickleSecurityMixin alone: pickle/unpickle gating
 
 # ── Agent ────────────────────────────────────────────────────────────
 python examples/agent_basics.py              # Agent/AgentConfig: async tool calls, agent swarms,
                                              #   sync-only cleanup fallback, GC warning
+python examples/agent_advanced.py            # Supervisor owning workers, back-pressure + graceful drain,
+                                             #   retry stopped by close, sandboxed memory, picklable agent
 
 # ── Filesystem ──────────────────────────────────────────────────────
 python examples/filesystem_resource.py       # fsspec-backed ManagedResource
@@ -68,9 +72,11 @@ python examples/etl_multiprocessing_pool.py  # Multiprocessing ETL — fan-out f
 | `managed_resource_pickle.py` | `ManagedResource.__getstate__`/`__setstate__`, `allow_pickle`, `trusted_unpickle_scope()`, `_restore_runtime_state()`, `BOTI_ALLOW_TRUSTED_RESOURCE_UNPICKLE` |
 | `resource_error_recovery.py` | `ManagedResource.close()`/`__exit__` — cleanup-error suppression when a user exception is already propagating vs. propagation on a clean body, `suppress_errors` symmetry, cleanup failures logged even when suppressed |
 | `lifecycle_core_standalone.py` | `LifecycleCore` composed with no other boti class — close barrier across threads, reentrant `close()`, sync/async context managers, GC leak warning |
+| `lifecycle_hooks_and_cancellation.py` | `LifecycleCore` — `_cleanup()`/`_acleanup()` dispatch along the MRO (plain mixins, overrides without `super()`), `closing` vs `closed`, a failing hook not stopping the others, `asyncio.wait_for(aclose())` interrupting an async hook, cancellation deferred while sync hooks run, `cleanup_in_worker_thread = False` for a `sqlite3` connection, `aclose()` from event loops in other threads, leak warnings routed to instance/class/module loggers |
 | `fsspec_mixin_standalone.py` | `FsspecMixin` composed directly with `LifecycleCore` — lazy `require_fs()`, single-flight `fs_factory`, release-on-close via `_release_transient_state()`, `RuntimeError` when unconfigured |
 | `pickle_security_mixin_standalone.py` | `PickleSecurityMixin` composed directly with `LifecycleCore` (no fs at all) — `allow_pickle` gate, `trusted_unpickle_scope()`, `__getstate__` degrading safely with no fs-owned keys present |
 | `agent_basics.py` | `Agent`, `AgentConfig` — async tool-calling under `_assert_open()`, a concurrent multi-agent swarm closed via `asyncio.gather`, a sync-only agent relying on `aclose()`'s `_cleanup()` thread fallback, `verbose`/`debug` logger levels, GC leak warning |
+| `agent_advanced.py` | `Agent` — a supervisor owning worker agents (`asyncio.gather(..., return_exceptions=True)`, crashed-worker replacement, workers closed in `_acleanup()`), a plain tool-client mixin whose `_cleanup()` runs without `super()`, `asyncio.Semaphore` back-pressure with a graceful drain and `asyncio.wait_for(aclose())` deadline, retry with backoff stopped by `_assert_open()`, memory in a `SecureResource` sandbox with `Logger.bind()` per conversation, `PicklableLifecycleCoreMixin` round trip |
 | `filesystem_resource.py` | `ManagedResource` — `require_fs()`, `fs_factory`, `_owns_fs` |
 | `filesystem_config.py` | `FilesystemConfig`, `create_filesystem()`, `FilesystemAdapter`, `storage_path`, `to_fsspec_options()`, S3/SSRF validation |
 | `filesystem_supported_backends.py` | `_ALLOWED_FS_TYPES`, `FilesystemAdapter.get_filesystem()` for all 23 backends |
@@ -81,7 +87,7 @@ python examples/etl_multiprocessing_pool.py  # Multiprocessing ETL — fan-out f
 | `logger.py` | `Logger` — `LoggerConfig`, all log levels, `set_level()`, PII redaction in `extra` dicts, `default_logger()` factory with LRU cache, exception logging |
 | `logger_bind.py` | `Logger.bind()` — request/task-scoped structured context, chained binds, copy isolation, PII redaction on bound fields |
 | `logger_runtime.py` | `LoggerRuntime` — `ensure_listener()`, `add_destination()`, `stop_listener()`, `SafeRotatingFileHandler`, `PIISecretFilter`, multi-destination routing |
-| `security_extended.py` | `validate_environment_bindings()`, `is_valid_env_var_name()`, `is_valid_identifier()`, `is_valid_dotted_identifier()`, `is_secure_path()` with edge cases |
+| `security_extended.py` | `validate_environment_bindings()`, `is_valid_env_var_name()`, `is_valid_identifier()`, `is_valid_dotted_identifier()`, `has_dunder_identifier()`, `is_secure_path()` with edge cases |
 | `settings.py` | `SqlDatabaseSettings`, `FilesystemSettings`, `load_prefixed_model()`, `load_dotenv_values()`, env override precedence |
 | `sql_database_settings_pool.py` | `SqlDatabaseSettings` — pool sizing (`pool_size`, `max_overflow`, `pool_timeout`, `pool_recycle`, `pool_pre_ping`), `worker_connection_env_var` multi-worker pattern, `connect_args`/`execution_options` JSON passthrough, `query_only` default |
 | `project_environment.py` | `ProjectService.detect_project_root()`, `setup_environment()` |

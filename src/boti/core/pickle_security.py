@@ -16,7 +16,6 @@ the gate open. Only enable it where every producer is trusted.
 
 from __future__ import annotations
 
-import asyncio
 import contextlib
 import logging
 import os
@@ -145,22 +144,15 @@ class PickleSecurityMixin:
 
     def _state_without_transient_runtime_attrs(self) -> dict[str, Any]:
         try:
-            state = self.__dict__.copy()
+            state: dict[str, Any] = self._state_without_runtime()  # type: ignore[attr-defined]
         except AttributeError:
             raise TypeError(
                 f"Cannot pickle {self.__class__.__name__}: subclasses using __slots__ "
                 "must override __getstate__/__setstate__."
             ) from None
-        for attr in (
-            "_state_lock",
-            "_fs_init_lock",
-            "_aclose_lock",
-            "_closed_event",
-            "_closing_thread",
-            "_closing_task",
-            "_finalizer",
-            "logger",
-        ):
+        # The fs init lock is per process and the logger is rebuilt from
+        # config by __setstate__; neither travels.
+        for attr in ("_fs_init_lock", "logger"):
             state.pop(attr, None)
         return state
 
@@ -194,17 +186,18 @@ class PickleSecurityMixin:
                 f"Set {self._TRUSTED_UNPICKLE_ENV}=1 only in trusted runtimes."
             )
 
-        self.__dict__.update(state)
-        self._state_lock = threading.RLock()
+        # Installs the state, rebuilds the LifecycleCore runtime and attaches
+        # the leak finalizer; the logger is rebuilt from config below.
+        self._restore_state(state)  # type: ignore[attr-defined]
         self._fs_init_lock = threading.Lock()
-        self._aclose_lock = asyncio.Lock()
-        self._closed_event = threading.Event()
-        self._closing = False
-        self._closing_thread: int | None = None
-        self._closing_task: asyncio.Task[Any] | None = None
-        self._configure_logger()  # type: ignore[attr-defined]
-        self._restore_runtime_state()
-        self._attach_finalizer()  # type: ignore[attr-defined]
+        try:
+            self._configure_logger()  # type: ignore[attr-defined]
+            self._restore_runtime_state()
+        except Exception:
+            # Nothing usable was restored, so there is nothing to report as
+            # leaked (same rule as SecureResource.__init__).
+            self._detach_finalizer()  # type: ignore[attr-defined]
+            raise
 
     def _restore_runtime_state(self) -> None:
         """Hook for subclasses to rebuild transient runtime dependencies after unpickling."""

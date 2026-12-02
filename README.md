@@ -551,7 +551,7 @@ async def main() -> None:
 asyncio.run(main())
 ```
 
-An agent that implements only a synchronous `_cleanup()` still works under `async with` — `aclose()` runs the sync cleanup in a worker thread. And like every lifecycle object in `boti`, an agent that is garbage-collected without being closed emits a leak warning, so a forgotten agent in a long-running service is never silent.
+An agent that implements only a synchronous `_cleanup()` still works under `async with` — `aclose()` runs the sync cleanup in a worker thread (set `cleanup_in_worker_thread = False` on the class if the resource is bound to the thread that created it, such as a default `sqlite3` connection). And like every lifecycle object in `boti`, an agent that is garbage-collected without being closed emits a leak warning, so a forgotten agent in a long-running service is never silent.
 
 ## More docs
 
@@ -566,13 +566,15 @@ An agent that implements only a synchronous `_cleanup()` still works under `asyn
   - [`managed_resource_pickle.py`](examples/managed_resource_pickle.py) — pickle denial by default, `trusted_unpickle_scope()` context manager, `_restore_runtime_state()` after unpickling, and the `BOTI_ALLOW_TRUSTED_RESOURCE_UNPICKLE` environment variable.
 
   - [`lifecycle_core_standalone.py`](examples/lifecycle_core_standalone.py) — `LifecycleCore` used on its own (the piece extracted from `ManagedResource` so it can back unrelated classes like `Agent`): a plain class gains the full sync+async close barrier, context-manager protocol, and GC leak warning with no other boti imports; also shows the barrier blocking a second closer and reentrant `close()` from a cleanup hook.
+  - [`lifecycle_hooks_and_cancellation.py`](examples/lifecycle_hooks_and_cancellation.py) — `LifecycleCore` beyond the basics: every class's own `_cleanup()`/`_acleanup()` running along the MRO exactly once (plain mixins, overrides without `super()`), `closing` versus `closed`, a failing hook not stopping the others, `asyncio.wait_for(obj.aclose(), timeout)` interrupting a hanging async hook, a cancellation deferred while the sync hooks run, `cleanup_in_worker_thread = False` for a thread-bound `sqlite3` connection, `aclose()` from event loops in other threads, and where the leak warning goes (instance, class or module logger).
   - [`fsspec_mixin_standalone.py`](examples/fsspec_mixin_standalone.py) — `FsspecMixin` composed directly onto `LifecycleCore` for a filesystem-only resource, without pickle-security or the `ResourceConfig`/`Logger` machinery: lazy `require_fs()` materialisation, single-flight factory calls under concurrency, and filesystem release wired into the close barrier.
   - [`pickle_security_mixin_standalone.py`](examples/pickle_security_mixin_standalone.py) — `PickleSecurityMixin` composed directly onto `LifecycleCore` (no fsspec): pickle denied by default and allowed with `allow_pickle=True`, unpickle gated by `trusted_unpickle_scope()`, and `__getstate__` degrading safely when no filesystem state exists.
   - [`resource_error_recovery.py`](examples/resource_error_recovery.py) — `ManagedResource` cleanup-failure semantics: `__exit__` suppressing a cleanup error while a user exception is already propagating (so the original is not masked) versus letting it propagate otherwise, `close(suppress_errors=...)`, and cleanup failures always being logged.
 
   **AI agents**
 
-  - [`agent_basics.py`](examples/agent_basics.py) — the `Agent` base class built on `LifecycleCore`: `AgentConfig` logging levels, async tool-calling guarded by `_assert_open()`, a real async `_acleanup()`, a concurrent multi-agent swarm closed via `asyncio.gather`, a sync-only agent relying on the `aclose()` to-thread fallback, and the GC leak warning for an abandoned agent.
+  - [`agent_advanced.py`](examples/agent_advanced.py) — agents in production shape: a supervisor that owns its workers (fan-out with `asyncio.gather`, fault isolation, replacing a crashed worker, closing every worker from its own `_acleanup()`), a plain tool-client mixin whose `_cleanup()` runs on close with no `super()` plumbing, back-pressure with `asyncio.Semaphore` and a graceful drain that gives in-flight calls a grace period before cancelling them, retry with exponential backoff that stops as soon as the agent is closing, conversation memory kept inside a `SecureResource` sandbox with `Logger.bind()` context on every line, and a `PicklableLifecycleCoreMixin` agent that survives a pickle round trip with a fresh close barrier.
+  - [`agent_basics.py`](examples/agent_basics.py) — the `Agent` base class built on `LifecycleCore`: `AgentConfig` logging levels, async tool-calling guarded by `_assert_open()`, a real async `_acleanup()`, a concurrent multi-agent swarm closed via `asyncio.gather`, a sync-only agent whose `_cleanup()` runs in a worker thread under `aclose()`, and the GC leak warning for an abandoned agent.
 
   **Filesystem abstractions**
 

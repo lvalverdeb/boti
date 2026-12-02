@@ -5,6 +5,11 @@ This script performs constructor-level connection attempts for all fs types in
 credentials, or reachable services; those attempts are reported with the
 exception type and message so you can quickly identify missing prerequisites.
 
+The host-based backends (ftp, sftp, hdfs, arrow_hdfs) point at ``localhost``,
+which the SSRF guard rejects by default. The probe allowlists that host for its
+own duration via ``add_endpoint_to_allowlist()`` so the constructor is reached;
+production code should allowlist only the internal hosts it really needs.
+
 Run with:
     uv run python examples/filesystem_supported_backends.py
 """
@@ -19,8 +24,16 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from boti.core.filesystem import FilesystemAdapter, FilesystemConfig
+from boti.core.filesystem import (
+    ENDPOINT_ALLOWLIST,
+    FilesystemAdapter,
+    FilesystemConfig,
+    add_endpoint_to_allowlist,
+)
 from boti.core.filesystem_security import _ALLOWED_FS_TYPES
+
+# Local host used by the ftp/sftp/hdfs/arrow_hdfs probes; see module docstring.
+_PROBE_HOST = "localhost"
 
 
 @dataclass(frozen=True)
@@ -60,8 +73,8 @@ def _build_specs(tmp_dir: Path) -> dict[str, BackendSpec]:
         "az": BackendSpec(fs_path="container/path", fs_options={}),
         "abfs": BackendSpec(fs_path="container/path", fs_options={}),
         "adl": BackendSpec(fs_path="container/path", fs_options={}),
-        "ftp": BackendSpec(fs_path="/", fs_options={"host": "localhost"}),
-        "sftp": BackendSpec(fs_path="/", fs_options={"host": "localhost"}),
+        "ftp": BackendSpec(fs_path="/", fs_options={"host": _PROBE_HOST}),
+        "sftp": BackendSpec(fs_path="/", fs_options={"host": _PROBE_HOST}),
         "http": BackendSpec(fs_path="https://example.com", fs_options={}),
         "https": BackendSpec(fs_path="https://example.com", fs_options={}),
         "zip": BackendSpec(fs_path=str(zip_path), fs_options={"fo": str(zip_path)}),
@@ -83,9 +96,18 @@ def _build_specs(tmp_dir: Path) -> dict[str, BackendSpec]:
             fs_options={"org": "fsspec", "repo": "filesystem_spec"},
         ),
         "git": BackendSpec(fs_path=str(tmp_dir), fs_options={}),
-        "arrow_hdfs": BackendSpec(fs_path="/", fs_options={"host": "localhost", "port": 8020}),
-        "hdfs": BackendSpec(fs_path="/", fs_options={"host": "localhost", "port": 8020}),
+        "arrow_hdfs": BackendSpec(fs_path="/", fs_options={"host": _PROBE_HOST, "port": 8020}),
+        "hdfs": BackendSpec(fs_path="/", fs_options={"host": _PROBE_HOST, "port": 8020}),
     }
+
+
+def _probe(fs_type: str, spec: BackendSpec) -> tuple[str, str]:
+    try:
+        config = FilesystemConfig(fs_type=fs_type, fs_path=spec.fs_path, fs_options=spec.fs_options)
+        FilesystemAdapter(config, max_attempts=1).get_filesystem()
+    except Exception as exc:  # pragma: no cover - example diagnostics
+        return "failed", f"{type(exc).__name__}: {exc}"
+    return "ok", "client created"
 
 
 def main() -> None:
@@ -95,21 +117,14 @@ def main() -> None:
         tmp_dir = Path(tmp)
         specs = _build_specs(tmp_dir)
 
-        for fs_type in sorted(_ALLOWED_FS_TYPES):
-            spec = specs.get(fs_type, BackendSpec(fs_path="/", fs_options={}))
-            try:
-                config = FilesystemConfig(
-                    fs_type=fs_type, fs_path=spec.fs_path, fs_options=spec.fs_options
-                )
-                adapter = FilesystemAdapter(config, max_attempts=1)
-                adapter.get_filesystem()
-                status = "ok"
-                detail = "client created"
-            except Exception as exc:  # pragma: no cover - example diagnostics
-                status = "failed"
-                detail = f"{type(exc).__name__}: {exc}"
-
-            print(f"[{status:6}] fs_type={fs_type:10} path={spec.fs_path!r} -> {detail}")
+        add_endpoint_to_allowlist(_PROBE_HOST)
+        try:
+            for fs_type in sorted(_ALLOWED_FS_TYPES):
+                spec = specs.get(fs_type, BackendSpec(fs_path="/", fs_options={}))
+                status, detail = _probe(fs_type, spec)
+                print(f"[{status:6}] fs_type={fs_type:10} path={spec.fs_path!r} -> {detail}")
+        finally:
+            ENDPOINT_ALLOWLIST.discard(_PROBE_HOST)
 
 
 if __name__ == "__main__":

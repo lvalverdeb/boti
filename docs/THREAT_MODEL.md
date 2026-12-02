@@ -283,8 +283,8 @@ to an ancestor of a root.
 | | |
 |---|---|
 | Assets | Resources (file handles, connections, filesystems) that must be released exactly once; invariants of code running after `close()`. |
-| Trust boundary | Concurrent callers of `close()`/`aclose()`, context exits, garbage collection. |
-| Attacker | Not adversarial: the threat is a race or a reentrant call. |
+| Trust boundary | Concurrent callers of `close()`/`aclose()` on any thread or event loop, task cancellation, context exits, garbage collection. |
+| Attacker | Not adversarial: the threat is a race, a reentrant call or a cancellation at the wrong moment. |
 
 **Defended**
 
@@ -293,16 +293,45 @@ to an ancestor of a root.
   `tests/lifecycle/test_barrier.py::test_sync_callers_from_other_threads_return_after_cleanup_finished`,
   `tests/lifecycle/test_barrier.py::test_close_from_inside_the_sync_hook_returns`,
   `tests/core/test_lifecycle.py::test_managed_resource_close_idempotency`.
+- `aclose()` is the same barrier, across event loops and threads: callers
+  on other loops return when the cleanup has finished, and a sync `close()`
+  in flight on another thread is awaited rather than raced —
+  `tests/lifecycle/test_barrier.py::test_aclose_from_other_event_loops_returns_after_cleanup`,
+  `tests/lifecycle/test_barrier.py::test_aclose_waits_for_a_sync_closer_on_another_thread`.
+- Reentrancy is recognised only inside the closer's own call tree (child
+  tasks, `to_thread` workers); a thread that merely ran the hooks earlier, or
+  was spawned while they were submitted, is not mistaken for the closer —
+  `tests/lifecycle/test_barrier.py::test_aclose_from_a_child_task_inside_the_async_hook_returns`,
+  `tests/lifecycle/test_barrier.py::test_close_queued_on_the_reused_worker_thread_waits_for_the_barrier`,
+  `tests/lifecycle/test_barrier.py::test_pool_thread_spawned_by_the_close_does_not_inherit_the_token`.
+- Every class's own `_cleanup()`/`_acleanup()` runs exactly once per close,
+  and a failing hook does not skip the others —
+  `tests/lifecycle/test_hooks.py::test_documenting_stub_in_the_middle_does_not_shadow_base_hook`,
+  `tests/lifecycle/test_hooks.py::test_failing_sync_hook_does_not_stop_others_and_first_error_is_raised`.
+- A cancelled `aclose()` never reports the object closed, nor releases
+  waiters, while a hook is still running —
+  `tests/lifecycle/test_cancellation.py::test_cancellation_during_the_worker_waits_for_the_sync_hook_then_reraises`.
 - A filesystem is never attached to a closed resource —
   `tests/core/test_lifecycle.py::test_close_during_fs_factory_discards_filesystem`,
   `tests/core/test_lifecycle.py::test_closed_property_responsive_while_fs_factory_blocks`.
-- A live object reclaimed by GC without `close()` is reported —
-  `tests/core/test_lifecycle.py::test_gc_finalizer_fires_when_not_closed`.
+- A live object reclaimed by GC without `close()`, or after a cleanup that
+  failed or was interrupted, is reported —
+  `tests/core/test_lifecycle.py::test_gc_finalizer_fires_when_not_closed`,
+  `tests/lifecycle/test_leak_warning.py::test_failed_cleanup_keeps_the_finalizer_and_reports_at_gc`.
 
 **Explicitly not defended**
 
 - *Cleanup hooks that misbehave.* A `_cleanup()` that blocks forever blocks
-  every concurrent closer; the barrier has no timeout by design.
+  every concurrent closer; `close()` has no timeout by design. `aclose()`
+  can be cancelled instead: a first cancellation still waits for the sync
+  hooks, a second abandons them, and the abandoned hook keeps running in its
+  worker thread with the object's transient state left in place for it.
+- *Hooks that spawn threads on free-threaded builds* (or under
+  `-X thread_inherit_context=1`). A pool thread created by a hook's own
+  `asyncio.to_thread` inherits the closer's reentrancy identity; a concurrent
+  `close()` of the same object landing on that thread during the close
+  returns before the close has finished. The thread the barrier itself
+  spawns does not inherit it (see above).
 - *Subclasses that override `__enter__`* and do not call `close()` on their
   own exit path (the exits are `@final`; the enters are not).
 

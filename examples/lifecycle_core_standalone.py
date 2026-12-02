@@ -14,15 +14,15 @@ Demonstrates:
   - The close() barrier: a second thread blocks until the first's cleanup
     has actually finished, rather than racing past it
   - Reentrant close() from within a cleanup hook (no deadlock)
-  - GC leak warning via weakref.finalize
+  - GC leak warning via weakref.finalize, delivered through logging
 """
 
 from __future__ import annotations
 
 import asyncio
 import gc
+import logging
 import threading
-import warnings
 
 from boti.core.lifecycle import LifecycleCore
 
@@ -130,19 +130,30 @@ def example_reentrant_close_from_cleanup() -> None:
 
 
 def example_gc_leak_warning() -> None:
-    """A handle that is garbage collected without close() warns via
-    weakref.finalize, so leaked resources are never silent."""
-    with warnings.catch_warnings(record=True) as caught:
-        warnings.simplefilter("always")
+    """A handle that is garbage collected without close() is reported via
+    weakref.finalize, so leaked resources are never silent. A handle with no
+    logger of its own reports on the ``boti.core.lifecycle`` logger."""
+    caught: list[str] = []
+
+    class Capture(logging.Handler):
+        def emit(self, record: logging.LogRecord) -> None:
+            caught.append(record.getMessage())
+
+    lifecycle_log = logging.getLogger("boti.core.lifecycle")
+    handler = Capture()
+    lifecycle_log.addHandler(handler)
+    try:
         _leaked = WorkerHandle("forgotten-worker")
         _leaked = None
         gc.collect()
+    finally:
+        lifecycle_log.removeHandler(handler)
 
-        leak_warnings = [w for w in caught if "garbage collected" in str(w.message)]
-        if leak_warnings:
-            print(f"  leak warning issued: {leak_warnings[0].message}")
-        else:
-            print("  (no warning — handle was not collected)")
+    leak_warnings = [m for m in caught if "garbage collected" in m]
+    if leak_warnings:
+        print(f"  leak warning issued: {leak_warnings[0]}")
+    else:
+        print("  (no warning — handle was not collected)")
     print()
 
 

@@ -12,139 +12,375 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import contextvars
+import functools
+import inspect
 import logging
 import threading
-import warnings
+import types
 import weakref
-from typing import Any, Self, final
+from collections.abc import Callable, Coroutine
+from types import TracebackType
+from typing import Any, ClassVar, Protocol, Self, cast, final
 
 __all__ = ["LifecycleCore"]
 
-# Module-level fallback for staticmethods with no instance logger available.
-# Debug level only — this is an expected/best-effort probe.
+# Fallback for cleanup errors and leak warnings when an object has no logger.
 _module_log = logging.getLogger(__name__)
 
+# Reentrancy tokens of every object whose close is running in this context.
+# The closer adds its token before running the hooks. asyncio tasks and
+# ``asyncio.to_thread`` workers started by the hooks run in a copy of the
+# context, so a close()/aclose() from any of them is recognised as reentrant.
+# A plain ``threading.Thread`` only inherits it when started with a copied
+# context (``context=`` on 3.14+, ``contextvars.copy_context().run`` before),
+# which free-threaded builds do by default. That default is also why the
+# worker-thread step is submitted from an empty context (see
+# ``_run_cleanup_hooks_in_worker``); a hook that calls ``asyncio.to_thread``
+# itself on such a build can still leave the token on a newly spawned pool
+# thread.
+_CLOSING: contextvars.ContextVar[frozenset[object]] = contextvars.ContextVar(
+    "boti_lifecycle_closing", default=frozenset()
+)
 
-# WMC is concentrated in the close/aclose barrier state machine (close,
-# aclose, _aclose_claim_barrier, _same_thread_close_is_reentrant,
-# _raise_if_barrier_wait_would_deadlock), which is one cohesive invariant
-# around _state_lock/_closing_thread/_closing_task/_closed_event, not several
-# bolted-together responsibilities. Splitting it to shave points off the WMC
-# score risks reintroducing the kind of thread/task-identity bug that
-# _acleanup()'s docstring already describes fixing once. Do not restructure
-# it to satisfy a linter threshold.
+_HOOK_NAMES = ("_cleanup", "_acleanup")
+_ONCE_WRAPPED = "_lifecycle_once_per_close"
+
+_AsyncWaiter = tuple[asyncio.AbstractEventLoop, "asyncio.Future[None]"]
+
+
+class _LoggerLike(Protocol):
+    """What ``LifecycleCore`` needs from a logger: ``logging.Logger`` or boti's."""
+
+    def warning(self, msg: str) -> None: ...
+
+    def error(self, msg: str, *, exc_info: BaseException | None = ...) -> None: ...
+
+
+_UNSET: Any = object()
+
+
+class _LeakState:
+    """What the GC finalizer reads at leak time. Must never reference the object."""
+
+    __slots__ = ("cleanup_failed", "logger")
+
+    def __init__(self) -> None:
+        self.logger: Any = _UNSET  # the instance logger, once assigned
+        self.cleanup_failed = False
+
+
+def _holder_of(obj: object) -> _LeakState:
+    """The object's leak holder, created on first use.
+
+    Plain attribute access only: touching ``__dict__`` during construction
+    would make CPython materialise it and slow every later attribute write.
+    """
+    state: _LeakState | None = getattr(obj, "_leak_state", None)
+    if state is None:
+        state = _LeakState()
+        object.__setattr__(obj, "_leak_state", state)
+    return state
+
+
+class _LoggerSlot:
+    """Data descriptor behind ``logger``.
+
+    Keeps the instance value in the leak holder the GC finalizer reads.
+    ``__init_subclass__`` rewraps a plain ``logger`` class attribute of a
+    subclass or mixin into one of these with that value as default, so the
+    class-level read, instance assignment (``None`` included) and ``del``
+    all behave as for a plain attribute, at no cost to other attributes.
+    """
+
+    __slots__ = ("default",)
+
+    def __init__(self, default: Any = None) -> None:
+        self.default = default
+
+    def __get__(self, obj: object | None, owner: type | None = None) -> Any:
+        if obj is None:
+            return self.default
+        state: _LeakState | None = getattr(obj, "_leak_state", None)
+        if state is None or state.logger is _UNSET:
+            return self.default
+        return state.logger
+
+    def __set__(self, obj: object, value: Any) -> None:
+        _holder_of(obj).logger = value
+
+    def __delete__(self, obj: object) -> None:
+        _holder_of(obj).logger = _UNSET
+
+
+def _first_run_this_close(obj: object, hook: Callable[..., Any]) -> bool:
+    guard = getattr(obj, "_first_run_this_close", None)
+    return True if guard is None else bool(guard(hook))
+
+
+def _once_per_close(hook: Callable[..., Any]) -> Callable[..., Any]:
+    """Wrap a cleanup hook so it runs at most once per close.
+
+    ``close()``/``aclose()`` call every class's own hook along the MRO; a hook
+    that also chains to ``super()`` would otherwise run its parent's twice.
+    Plain mixins are wrapped too; on an object that is not a ``LifecycleCore``
+    the guard is a no-op.
+    """
+    wrapper: Callable[..., Any]
+    if inspect.iscoroutinefunction(hook):
+
+        @functools.wraps(hook)
+        async def async_wrapper(self: object) -> None:
+            if _first_run_this_close(self, hook):
+                await hook(self)
+
+        wrapper = async_wrapper
+    else:
+
+        @functools.wraps(hook)
+        def sync_wrapper(self: object) -> None:
+            if _first_run_this_close(self, hook):
+                hook(self)
+
+        wrapper = sync_wrapper
+    setattr(wrapper, _ONCE_WRAPPED, True)
+    return wrapper
+
+
+def _wake(waiter: asyncio.Future[None]) -> None:
+    if not waiter.done():
+        waiter.set_result(None)
+
+
+# WMC is concentrated in the close/aclose barrier state machine, which is one
+# cohesive invariant around _state_lock/_closing/_closing_loop/_closed_event/
+# _async_waiters/_CLOSING, not several bolted-together responsibilities.
+# Do not split it to satisfy a linter threshold.
 # spaghetti-ignore[god-class]: see above
 class LifecycleCore:
     """
     Sync/async close barrier and context-manager protocol.
 
-    Handles both synchronous and asynchronous cleanup, thread-safe state
-    management, and provides a consistent context manager interface.
-    Subclasses/mixins that own transient runtime state (e.g. a filesystem
-    handle) should override ``_release_transient_state()`` rather than
-    touching ``close()``/``aclose()`` directly.
+    The first ``close()``/``aclose()`` caller runs the cleanup hooks; every
+    other caller — any thread, any task, any event loop — waits until that
+    cleanup has finished, so a return from either means cleanup is done. A
+    call from inside the object's own cleanup (directly, from a child task,
+    or from an ``asyncio.to_thread`` worker) returns immediately.
+
+    Subclasses release resources in ``_cleanup()``/``_acleanup()``; every
+    class's own hook runs, most-derived first, so a mixin's hook can never be
+    shadowed. Mixins that own transient runtime state (e.g. a filesystem
+    handle) override ``_release_transient_state()``.
     """
 
-    # Composers that want cleanup errors logged should set a real logger and
-    # debug flag; these safe defaults let LifecycleCore stand alone otherwise.
-    logger: Any = None
-    debug: bool = False
+    # Logger for cleanup errors and the leak warning; the module logger when
+    # None. Define it as a plain attribute on a subclass, or assign
+    # ``self.logger`` at any time (before ``super().__init__()`` included):
+    # both reach the holder the GC finalizer reads. A subclass *property* (or
+    # other descriptor) cannot be read without the instance, so such classes
+    # should assign ``self.logger`` instead.
+    logger: _LoggerLike | None = _LoggerSlot()  # type: ignore[assignment]
+    # ``aclose()`` runs the ``_cleanup()`` hooks in a worker thread so the
+    # event loop stays free. Resources bound to the thread that created them
+    # (a default ``sqlite3`` connection, for one) cannot be closed from there:
+    # such subclasses set this False and accept that the loop is blocked for
+    # the duration of their sync hooks.
+    cleanup_in_worker_thread: bool = True
 
-    def __init__(self) -> None:
+    # Per-process runtime state, rebuilt by _init_runtime() and never pickled.
+    _RUNTIME_ATTRS: ClassVar[tuple[str, ...]] = (
+        "_state_lock",
+        "_closing",
+        "_closing_loop",
+        "_closed_event",
+        "_async_waiters",
+        "_hooks_run",
+        "_close_token",
+        "_cleanup_abandoned",
+        "_leak_state",
+        "_finalizer",
+    )
+
+    def __init__(self, **kwargs: Any) -> None:
         self._is_closed = False
-        self._closing = False
+        self._init_runtime()
+        super().__init__(**kwargs)
+        self._attach_finalizer()
 
+    def __init_subclass__(cls, **kwargs: Any) -> None:
+        super().__init_subclass__(**kwargs)
+        for klass in cls.__mro__:
+            if klass is LifecycleCore or klass is object:
+                continue
+            if "logger" in vars(klass) and not hasattr(vars(klass)["logger"], "__get__"):
+                klass.logger = _LoggerSlot(vars(klass)["logger"])  # type: ignore[attr-defined]
+            for name in _HOOK_NAMES:
+                hook = klass.__dict__.get(name)
+                if isinstance(hook, types.FunctionType) and not hasattr(hook, _ONCE_WRAPPED):
+                    setattr(klass, name, _once_per_close(hook))
+
+    def _init_runtime(self) -> None:
+        """Create fresh per-process runtime state.
+
+        Called from ``__init__`` and, via ``_restore_state()``, from the
+        pickle mixins' ``__setstate__``: locks, events, loops, futures and the
+        leak report never travel in a pickle. Must not touch ``__dict__``
+        (see ``_holder_of``).
+        """
         self._state_lock = threading.RLock()
-        self._aclose_lock = asyncio.Lock()
-        # Set once cleanup has fully finished; concurrent close() callers wait
-        # on it so close() acts as a barrier rather than returning early.
+        self._closing = False
+        # Loop of an in-flight aclose() closer, to refuse a blocking close()
+        # on that loop's thread (it could never finish).
+        self._closing_loop: asyncio.AbstractEventLoop | None = None
+        # Set once cleanup has fully finished; sync callers wait on it.
         self._closed_event = threading.Event()
-        self._closing_thread: int | None = None
-        # Task identity of the aclose() closer: a reentrant aclose() from
-        # within _acleanup runs in the same task, while a sibling task on the
-        # same event loop (same OS thread) must still hit the barrier.
-        self._closing_task: asyncio.Task[Any] | None = None
+        # aclose() callers park on a future owned by their own loop.
+        self._async_waiters: list[_AsyncWaiter] = []
+        self._hooks_run: set[Callable[..., Any]] = set()
+        # Identity in _CLOSING; unique for as long as any context holds it.
+        self._close_token = object()
+        # True once a sync hook was left running in its worker thread.
+        self._cleanup_abandoned = False
+        # A logger assigned before __init__ already lives in a holder: keep it.
+        self._leak_state = _holder_of(self)
+        self._finalizer: weakref.finalize[Any, Any] | None = None
+
+    def _state_without_runtime(self) -> dict[str, Any]:
+        """Copy of ``__dict__`` minus the runtime state, for ``__getstate__``.
+
+        A logger assigned on the instance travels as a plain ``"logger"``
+        entry (it must be picklable itself); one defined on the class never
+        does.
+        """
+        state = self.__dict__.copy()
+        for attr in self._RUNTIME_ATTRS:
+            state.pop(attr, None)
+        if self._leak_state.logger is not _UNSET:
+            state["logger"] = self._leak_state.logger
+        return state
+
+    def _restore_state(self, state: dict[str, Any]) -> None:
+        """Counterpart of ``_state_without_runtime()`` for ``__setstate__``.
+
+        Installs ``state``, rebuilds the runtime state, moves a restored
+        instance logger into the holder and re-attaches the finalizer.
+        """
+        state = dict(state)
+        logger = state.pop("logger", _UNSET)
+        self.__dict__.update(state)
+        self._init_runtime()
+        if logger is not _UNSET:
+            self.logger = logger
         self._attach_finalizer()
 
     def _attach_finalizer(self) -> None:
-        """Install leak warnings only for live resources."""
+        """Install the leak warning for a live resource.
+
+        The finalizer is handed only the leak holder, never the object or its
+        ``__dict__`` (an attribute referring back to the object would keep it
+        alive forever), and reads the logger and the cleanup outcome from it
+        when the leak is detected, not at construction.
+        """
         if self._is_closed:
             self._finalizer = None
             return
         self._finalizer = weakref.finalize(
-            self, LifecycleCore._finalize_callback, self.logger, self.__class__.__name__
+            self, LifecycleCore._warn_leak, type(self), self._leak_state
         )
 
     @staticmethod
-    def _finalize_callback(logger: Any, class_name: str) -> None:
-        """Called by weakref.finalize when object is GC'd without explicit close."""
+    def _class_logger(cls: type) -> _LoggerLike | None:
+        """The class-level ``logger`` default, if any.
+
+        Any other descriptor (a property, a ``cached_property``) is skipped:
+        it cannot be evaluated without the instance.
+        """
+        for klass in cls.__mro__:
+            if "logger" in vars(klass):
+                value: Any = vars(klass)["logger"]
+                if isinstance(value, _LoggerSlot):
+                    return value.default  # type: ignore[no-any-return]
+                return None if hasattr(value, "__get__") else value
+        return None
+
+    @staticmethod
+    def _warn_leak(cls: type, state: _LeakState) -> None:
+        """Called by weakref.finalize when an object is GC'd without a successful close.
+
+        Receives only the class (which cannot keep the object alive) and the
+        leak holder; the logger is resolved at leak time.
+        """
+        class_name = cls.__name__
+        if state.cleanup_failed:
+            msg = (
+                f"{class_name} was garbage collected after its cleanup failed. "
+                "Resources may have leaked."
+            )
+        else:
+            msg = (
+                f"{class_name} was garbage collected without being closed. "
+                "Resources may have leaked. Please use context managers or call .close()."
+            )
+        logger = state.logger if state.logger is not _UNSET else LifecycleCore._class_logger(cls)
         try:
-            if logger is not None:
-                logger.warning(
-                    f"{class_name} was garbage collected without being closed. "
-                    f"Resources may have leaked. Please use context managers or call .close()."
-                )
-            else:
-                # Fallback to standard warning system if logger is already torn down
-                warnings.warn(
-                    f"{class_name} was garbage collected without being closed.",
-                    ResourceWarning,
-                    stacklevel=2,
-                )
+            (logger or _module_log).warning(msg)
         except Exception:
-            _module_log.debug("Exception in _finalize_callback (harmless during shutdown)")
-            # Never raise during interpreter shutdown or GC
+            # Never raise during interpreter shutdown or GC; still report.
+            with contextlib.suppress(Exception):
+                _module_log.warning(msg, exc_info=True)
 
     @property
     def closed(self) -> bool:
-        """Determines if the resource has been cleaned up."""
+        """True once cleanup has finished, successfully or not."""
         with self._state_lock:
             return self._is_closed
 
-    def _cleanup(self) -> None:
-        """Synchronous cleanup hook for subclasses. Override to release non-async resources.
+    @property
+    def closing(self) -> bool:
+        """True while a ``close()``/``aclose()`` is running cleanup.
 
-        Leaf/concrete subclasses only: an override here, however trivial,
-        replaces this no-op for every subclass beneath it — a base or mixin
-        class in the middle of a hierarchy that redefines this "to document
-        the hook" silently disables cleanup for any subclass that doesn't
-        re-override it again itself. Only define this where you have actual
-        resources to release.
+        ``_assert_open()`` rejects both closing and closed objects; ``closed``
+        stays False until cleanup has actually finished.
         """
-        pass
+        with self._state_lock:
+            return self._closing
+
+    def _cleanup(self) -> None:
+        """Synchronous cleanup hook. Override to release non-async resources.
+
+        ``close()`` and ``aclose()`` run every class's own ``_cleanup()`` along
+        the MRO, most-derived first, each at most once per close: a subclass
+        cannot shadow a base class's hook, and chaining to ``super()`` is
+        harmless but unnecessary. A failing hook is logged and does not stop
+        the others; the first error is re-raised once all have run. Under
+        ``aclose()`` the sync hooks run after the async ones, in a worker
+        thread unless ``cleanup_in_worker_thread`` is False.
+        """
 
     async def _acleanup(self) -> None:
-        """Asynchronous cleanup hook for subclasses. Override to release async resources.
+        """Asynchronous cleanup hook. Override to release async resources.
 
-        The default implementation runs the synchronous ``_cleanup()`` hook in
-        a ``to_thread`` worker, adopting closer identity so a reentrant
-        ``close()`` from within the hook is recognised instead of deadlocking.
-        A subclass that overrides this replaces that fallback entirely — it is
-        responsible for calling ``_cleanup()`` itself if it still wants it run.
-
-        Leaf/concrete subclasses only, same as ``_cleanup()``: Python's
-        override semantics are unconditional, so a pass-through stub anywhere
-        above the leaf class (even one that looks like harmless boilerplate)
-        silently skips both this method's default to-thread fallback and any
-        ``_cleanup()`` a further subclass defines. This is what caused a real
-        bug in ``Agent`` (see ``boti/tests/core/test_agent.py``): it isn't
-        preventable by restructuring this method, only by not redefining it
-        above the leaf class.
+        Same hierarchy and error semantics as ``_cleanup()``. Runs in the
+        task that called ``aclose()``, so task-bound resources (an anyio
+        cancel scope, for one) can be exited here; a cancellation of that task
+        interrupts the hook and skips the async hooks after it, but the
+        ``_cleanup()`` hooks still run. ``aclose()`` runs those afterwards
+        regardless, so an override here need not call them.
         """
-        await asyncio.to_thread(self._cleanup_adopting_closer_thread)
 
     def _release_transient_state(self) -> None:
         """Hook for mixins to drop transient runtime state after cleanup.
 
-        Runs in close()/aclose() after _cleanup()/_acleanup(), with
-        _state_lock held so the release is atomic with the _is_closed
-        transition. No-op here; e.g. a filesystem mixin would override this
-        to drop an owned filesystem reference.
+        Runs in close()/aclose() after the cleanup hooks, with _state_lock
+        held so the release is atomic with the _is_closed transition. If it
+        raises, waiters are still released; the error is logged and re-raised
+        to the closer unless a cleanup error is already propagating or
+        ``suppress_errors`` was given. No-op here; e.g. a filesystem mixin
+        would override this to drop an owned filesystem reference.
         """
-        pass
 
     def _assert_open(self) -> None:
-        """Raises RuntimeError if the resource is closed."""
+        """Raises RuntimeError if the resource is closed or closing."""
         with self._state_lock:
             if self._is_closed or self._closing:
                 raise RuntimeError(f"{self.__class__.__name__} is closed")
@@ -156,44 +392,183 @@ class LifecycleCore:
             with contextlib.suppress(Exception):
                 finalizer.detach()
 
-    def _same_thread_close_is_reentrant(self) -> bool:
-        """Whether a close() on the closer's own thread is genuinely reentrant.
+    def _log_hook_error(self, name: str, exc: BaseException) -> None:
+        """Report a failed cleanup hook, always with the traceback attached."""
+        (self.logger or _module_log).error(f"Error during {name}()", exc_info=exc)
 
-        Thread identity alone cannot tell a reentrant call (from inside the
-        closer's own cleanup) apart from a sibling task or loop callback that
-        merely shares the closer's OS thread: an async closer suspended at an
-        await leaves its event-loop thread free to run other code under the
-        same thread id.  Disambiguate with task identity.  Must be called with
-        ``_state_lock`` held.
+    # -- hook dispatch ------------------------------------------------------
+
+    def _own_hooks(self, name: str) -> list[Callable[[], Any]]:
+        """Each class's own hook ``name`` bound to self, most-derived first."""
+        return [
+            cls.__dict__[name].__get__(self, cls)
+            for cls in type(self).__mro__
+            if name in cls.__dict__
+        ]
+
+    def _first_run_this_close(self, hook: Callable[..., Any]) -> bool:
+        """Record ``hook`` as run during this close; False if it already was.
+
+        Before a close has started there is nothing to deduplicate against;
+        once one has, the guard stays on (an abandoned hook may still be
+        running after the object is closed).
         """
-        if self._closing_task is None:
-            # Closer is a sync close(); same thread means we're inside its
-            # _cleanup() call stack.
+        with self._state_lock:
+            if not (self._closing or self._is_closed):
+                return True
+            if hook in self._hooks_run:
+                return False
+            self._hooks_run.add(hook)
             return True
+
+    def _run_cleanup_hooks(self) -> None:
+        """Run every ``_cleanup()`` hook; re-raise the first failure after all ran."""
+        errors: list[Exception] = []
+        for hook in self._own_hooks("_cleanup"):
+            try:
+                hook()
+            except Exception as exc:
+                self._log_hook_error(hook.__qualname__, exc)
+                errors.append(exc)
+        if errors:
+            # pop: a local still holding the exception would form a reference
+            # cycle through its traceback and keep self alive until a cyclic GC.
+            raise errors.pop(0)
+
+    async def _run_acleanup_hooks(self) -> None:
+        """Run the ``_acleanup()`` hooks in this task, then the ``_cleanup()`` hooks.
+
+        A cancellation interrupts the async hook it lands in and skips the
+        async hooks after it; the sync hooks still run (the worker-thread step
+        defers a first cancellation, see ``_await_despite_cancellation``) and
+        the cancellation is re-raised afterwards, ahead of any hook error,
+        which has already been logged. The leak report counts the cleanup as
+        failed unless every hook ran to completion.
+        """
+        self._leak_state.cleanup_failed = True
+        errors: list[Exception] = []
+        interrupted = await self._run_async_hooks(errors)
+        deferred: asyncio.CancelledError | None = None
         try:
-            current = asyncio.current_task()
-        except RuntimeError:
-            # No running loop on this thread: we are the to_thread worker that
-            # adopted closer identity in _cleanup_adopting_closer_thread().
-            return True
-        return current is self._closing_task
+            if self.cleanup_in_worker_thread:
+                deferred = await self._await_despite_cancellation(
+                    self._run_cleanup_hooks_in_worker(), cancelled=interrupted
+                )
+            else:
+                self._run_cleanup_hooks()
+        except Exception as exc:  # already logged per hook
+            errors.append(exc)
+        if not errors and interrupted is None:
+            self._leak_state.cleanup_failed = False
+        # pop/del: a local still holding the raised exception would form a
+        # reference cycle through its traceback (see _run_cleanup_hooks).
+        cancellation = interrupted or deferred
+        del interrupted, deferred
+        if cancellation is not None:
+            box = [cancellation]
+            del cancellation
+            raise box.pop()
+        if errors:
+            raise errors.pop(0)
+
+    async def _run_async_hooks(self, errors: list[Exception]) -> asyncio.CancelledError | None:
+        """Run every ``_acleanup()`` hook; a cancellation stops the loop and is returned."""
+        for hook in self._own_hooks("_acleanup"):
+            try:
+                result = hook()
+                if inspect.isawaitable(result):
+                    await result
+            except asyncio.CancelledError as exc:
+                return exc
+            except Exception as exc:
+                self._log_hook_error(hook.__qualname__, exc)
+                errors.append(exc)
+        return None
+
+    async def _run_cleanup_hooks_in_worker(self) -> None:
+        """Run the sync hooks in the default executor, in a copy of this context.
+
+        The job is submitted from an *empty* context: on free-threaded builds
+        (or with ``-X thread_inherit_context=1``) a pool thread spawned by the
+        submission inherits the submitter's context and would carry this
+        object's reentrancy token for life, so a later unrelated ``close()``
+        landing on it would be taken for reentrant and return early. The hooks
+        themselves still run under a copy of this context, so a reentrant
+        ``close()`` from inside them is recognised.
+        """
+        loop = asyncio.get_running_loop()
+        ctx = contextvars.copy_context()
+
+        def submit() -> asyncio.Future[Any]:
+            return loop.run_in_executor(None, ctx.run, self._run_cleanup_hooks)
+
+        await contextvars.Context().run(submit)
+
+    async def _await_despite_cancellation(
+        self, coro: Coroutine[Any, Any, None], *, cancelled: asyncio.CancelledError | None
+    ) -> asyncio.CancelledError | None:
+        """Await ``coro`` as a task the caller's cancellation does not interrupt.
+
+        A first cancellation (``cancelled`` if one already landed in an async
+        hook) is deferred until the task has finished and returned for the
+        caller to re-raise; a second one abandons the wait:
+        the task is cancelled (its worker thread keeps running), the cleanup
+        counts as abandoned and the cancellation is raised at once. A task
+        cancelled from outside (event-loop shutdown) counts as abandoned too.
+        A failed task propagates, unless a cancellation is pending, which
+        takes precedence (the failure has already been logged).
+        """
+        task = asyncio.ensure_future(coro)
+        cancellation = cancelled
+        del cancelled, coro
+        while not task.done():
+            try:
+                await asyncio.wait({task})
+            except asyncio.CancelledError as exc:
+                # Kept without its traceback: that runs through asyncio.wait(),
+                # whose frame on 3.14+ refers back to this task, so the task
+                # holding the exception would form a cycle keeping self alive
+                # until a cyclic GC pass. It only points at the wait anyway.
+                if cancellation is not None:
+                    task.cancel()
+                    self._cleanup_abandoned = True
+                    del cancellation, task
+                    raise exc.with_traceback(None) from None
+                cancellation = exc.with_traceback(None)
+        if task.cancelled():
+            self._cleanup_abandoned = True
+        # Single-item boxes from here on: no local may still hold the task or
+        # an exception once one is raised or returned, or the traceback kept
+        # through this frame would form a reference cycle that keeps self
+        # alive until a cyclic GC pass.
+        task_box, cancel_box = [task], [cancellation]
+        del task, cancellation
+        failed = task_box[0].cancelled() or task_box[0].exception() is not None
+        if cancel_box[0] is not None and failed:
+            raise cast(asyncio.CancelledError, cancel_box.pop())
+        task_box.pop().result()
+        return cancel_box.pop()
+
+    # -- barrier ------------------------------------------------------------
+
+    def _reentrant(self) -> bool:
+        """Whether the caller is inside this object's own in-flight cleanup."""
+        return self._close_token in _CLOSING.get()
 
     def _raise_if_barrier_wait_would_deadlock(self) -> None:
-        """Refuse to block on the close barrier when doing so can never finish.
+        """Refuse to block on the barrier from the closer's own event-loop thread.
 
-        If the in-flight closer is an async task whose event loop runs on
-        *this* thread, its cleanup only completes once this thread returns to
-        the loop — which a blocking ``waiter.wait()`` here would prevent
-        forever.  Must be called with ``_state_lock`` held.
+        An async closer's cleanup only completes once its loop runs again; a
+        blocking wait on that loop's thread would prevent that forever. Must
+        be called with ``_state_lock`` held.
         """
-        closing_task = self._closing_task
-        if closing_task is None:
+        if self._closing_loop is None:
             return
         try:
             running_loop = asyncio.get_running_loop()
         except RuntimeError:
             return
-        if closing_task.get_loop() is running_loop:
+        if running_loop is self._closing_loop:
             raise RuntimeError(
                 f"{self.__class__.__name__}.close() called on an event-loop thread "
                 "while aclose() is in progress on the same loop — blocking on the "
@@ -201,143 +576,133 @@ class LifecycleCore:
                 "instead."
             )
 
+    def _enter_barrier(self) -> bool:
+        """Claim the barrier for a sync ``close()``, or wait for the closer.
+
+        True if the caller is now the closer and must run the cleanup hooks.
+        """
+        with self._state_lock:
+            if self._is_closed or self._reentrant():
+                return False
+            if not self._closing:
+                self._closing = True
+                return True
+            self._raise_if_barrier_wait_would_deadlock()
+        self._closed_event.wait()
+        return False
+
+    async def _aenter_barrier(self) -> bool:
+        """Claim the barrier for ``aclose()``, or wait for the closer.
+
+        A waiter parks on a future owned by *its own* loop; whoever finishes
+        the close — sync or async, on any thread — wakes it with
+        ``call_soon_threadsafe``, so loops in other threads are safe.
+        """
+        loop = asyncio.get_running_loop()
+        with self._state_lock:
+            if self._is_closed or self._reentrant():
+                return False
+            if not self._closing:
+                self._closing = True
+                self._closing_loop = loop
+                return True
+            waiter: asyncio.Future[None] = loop.create_future()
+            self._async_waiters.append((loop, waiter))
+        await waiter
+        return False
+
+    def _finish_close(self, *, raise_errors: bool) -> None:
+        """Mark the object closed and release every waiter, whatever happens.
+
+        ``_release_transient_state()`` runs under the state lock; if it
+        raises, the barrier is still released and the error logged; it is
+        re-raised only when ``raise_errors``. It is skipped when a sync hook
+        was abandoned in its worker thread, since that hook may still use the
+        state. The finalizer stays attached after a failed cleanup so a
+        leaked resource is still reported at GC.
+        """
+        waiters: list[_AsyncWaiter] = []
+        try:
+            with self._state_lock:
+                self._is_closed = True
+                self._closing = False
+                self._closing_loop = None
+                waiters, self._async_waiters = self._async_waiters, []
+                # An abandoned sync hook may still be using transient state.
+                if not self._cleanup_abandoned:
+                    self._release_transient_state()
+        except Exception as exc:
+            self._log_hook_error("_release_transient_state", exc)
+            if raise_errors:
+                raise
+        finally:
+            self._closed_event.set()
+            for loop, waiter in waiters:
+                # RuntimeError: the waiter's loop is already closed.
+                with contextlib.suppress(RuntimeError):
+                    loop.call_soon_threadsafe(_wake, waiter)
+            if not self._leak_state.cleanup_failed:
+                self._detach_finalizer()
+
     @final
     def close(self, *, suppress_errors: bool = False) -> None:
         """Synchronously release managed resources.
 
-        Thread-safe and idempotent.  The first caller runs ``_cleanup()``;
-        concurrent callers from other threads block until that cleanup has
-        finished, so ``close()`` is a barrier — when it returns, cleanup is
-        done.  A reentrant call from within the closer's own cleanup returns
-        immediately.  The state lock guards only the brief state transitions;
+        Thread-safe and idempotent. The first caller runs the ``_cleanup()``
+        hooks; concurrent callers block until that cleanup has finished, so
+        ``close()`` is a barrier — when it returns, cleanup is done. A
+        reentrant call from within the closer's own cleanup returns
+        immediately. The state lock guards only the brief state transitions;
         cleanup runs outside it so hooks can freely call other methods.
 
         Raises RuntimeError if called on an event-loop thread while aclose()
         is in flight on that loop (except reentrantly from the closer's own
         cleanup): waiting would deadlock the loop — ``await aclose()`` instead.
         """
-        with self._state_lock:
-            if self._is_closed:
-                return
-            if self._closing:
-                if (
-                    self._closing_thread == threading.get_ident()
-                    and self._same_thread_close_is_reentrant()
-                ):
-                    return
-                self._raise_if_barrier_wait_would_deadlock()
-                waiter = self._closed_event
-            else:
-                self._closing = True
-                self._closing_thread = threading.get_ident()
-                waiter = None
-        if waiter is not None:
-            waiter.wait()
+        if not self._enter_barrier():
             return
+        token = _CLOSING.set(_CLOSING.get() | {self._close_token})
+        self._leak_state.cleanup_failed = True  # until every hook has run
+        ok = False
         try:
-            self._cleanup()
-        except Exception:
-            if self.logger is not None:
-                self.logger.error(
-                    f"Error during {self.__class__.__name__}._cleanup()",
-                    exc_info=self.debug,
-                )
-            if not suppress_errors:
+            self._run_cleanup_hooks()
+            self._leak_state.cleanup_failed = False
+            ok = True
+        except BaseException as exc:
+            if not isinstance(exc, Exception) or not suppress_errors:
                 raise
         finally:
-            with self._state_lock:
-                self._is_closed = True
-                self._closing = False
-                self._closing_thread = None
-                self._release_transient_state()
-            self._closed_event.set()
-            self._detach_finalizer()
+            _CLOSING.reset(token)
+            self._finish_close(raise_errors=ok and not suppress_errors)
 
+    @final
     async def aclose(self, *, suppress_errors: bool = False) -> None:
         """Asynchronously release managed resources.
 
-        The async lock serialises concurrent async closes within the same event
-        loop.  A reentrant ``aclose()`` from within ``_acleanup()`` (same task)
-        returns before touching the non-reentrant async lock instead of
-        deadlocking on it; sibling tasks still queue on the lock and observe
-        the barrier.  If a sync ``close()`` from another thread is already in
-        flight, this call waits off-loop for it to finish, mirroring the
-        barrier semantics of ``close()``.  ``_detach_finalizer`` is called
-        inside the ``finally`` block so it runs even when cleanup raises.
+        Same barrier as ``close()``: the first caller runs the ``_acleanup()``
+        hooks in its own task and then the ``_cleanup()`` hooks; concurrent
+        callers — sibling tasks, other threads, other event loops — wait until
+        cleanup has finished. Cancelling the closer interrupts an async hook
+        and skips the async hooks after it, but the sync hooks still run;
+        while they run in their worker thread the closer keeps waiting
+        through a first cancellation and re-raises it once they have
+        finished, so ``closed`` never lies. A second cancellation abandons
+        the wait (the hooks keep running in the worker, transient state is
+        left in place) and the leak report then counts the cleanup as failed.
         """
-        if self._aclose_reentrant_or_closed():
+        if not await self._aenter_barrier():
             return
-
-        async with self._aclose_lock:
-            if not await self._aclose_claim_barrier():
-                return
-
-            try:
-                await self._acleanup()
-            except Exception:
-                if self.logger is not None:
-                    self.logger.error(
-                        f"Error during {self.__class__.__name__}._acleanup()",
-                        exc_info=self.debug,
-                    )
-                if not suppress_errors:
-                    raise
-            finally:
-                with self._state_lock:
-                    self._is_closed = True
-                    self._closing = False
-                    self._closing_thread = None
-                    self._closing_task = None
-                    self._release_transient_state()
-                self._closed_event.set()
-                self._detach_finalizer()
-
-    def _aclose_reentrant_or_closed(self) -> bool:
-        """True if ``aclose()`` should no-op immediately: already closed, or a
-        reentrant call from within this task's own ``_acleanup()`` (``_aclose_lock``
-        is already held by this task and asyncio locks are not reentrant, so
-        acquiring it again would deadlock).
-        """
-        with self._state_lock:
-            if self._is_closed:
-                return True
-            return (
-                self._closing
-                and self._closing_task is not None
-                and self._closing_task is asyncio.current_task()
-            )
-
-    async def _aclose_claim_barrier(self) -> bool:
-        """Under ``_aclose_lock``: claim the close barrier for this call, or wait
-        for an in-flight closer to finish.
-
-        Returns True if this call is now the closer and should run
-        ``_acleanup()``; False if the caller should return immediately
-        (already closed, a same-thread reentrant sync ``close()``, or an
-        in-flight closer's completion was awaited here).
-        """
-        with self._state_lock:
-            if self._is_closed or (self._closing and self._closing_thread == threading.get_ident()):
-                return False
-            if self._closing:
-                waiter = self._closed_event
-            else:
-                self._closing = True
-                self._closing_thread = threading.get_ident()
-                self._closing_task = asyncio.current_task()
-                return True
-        await asyncio.to_thread(waiter.wait)
-        return False
-
-    def _cleanup_adopting_closer_thread(self) -> None:
-        """Run ``_cleanup()`` in a ``to_thread`` worker, adopting closer identity.
-
-        Without this, a reentrant ``close()`` from inside the hook would not
-        match ``_closing_thread`` and would deadlock waiting on its own barrier.
-        """
-        with self._state_lock:
-            self._closing_thread = threading.get_ident()
-        self._cleanup()
+        token = _CLOSING.set(_CLOSING.get() | {self._close_token})
+        ok = False
+        try:
+            await self._run_acleanup_hooks()
+            ok = True
+        except BaseException as exc:
+            if not isinstance(exc, Exception) or not suppress_errors:
+                raise
+        finally:
+            _CLOSING.reset(token)
+            self._finish_close(raise_errors=ok and not suppress_errors)
 
     def __enter__(self) -> Self:
         """Enter the resource context.
@@ -351,7 +716,12 @@ class LifecycleCore:
         return self
 
     @final
-    def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc_val: BaseException | None,
+        exc_tb: TracebackType | None,
+    ) -> None:
         # Suppress cleanup errors only when an exception is already propagating,
         # so the original exception is not replaced by a cleanup failure.
         self.close(suppress_errors=exc_type is not None)
@@ -361,6 +731,11 @@ class LifecycleCore:
         return self
 
     @final
-    async def __aexit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
+    async def __aexit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc_val: BaseException | None,
+        exc_tb: TracebackType | None,
+    ) -> None:
         # Same rationale as __exit__: preserve the original exception.
         await self.aclose(suppress_errors=exc_type is not None)

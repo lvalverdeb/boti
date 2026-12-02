@@ -44,8 +44,9 @@ class FsspecMixin:
     def _release_transient_state(self) -> None:
         """Drop the owned filesystem reference.
 
-        Runs in close()/aclose() after _cleanup(), with _state_lock held so the
-        release is atomic with the _is_closed transition.
+        Runs in close()/aclose() after the cleanup hooks, with _state_lock held
+        so the release is atomic with the closed transition; skipped when a
+        sync hook was abandoned in its worker thread (see LifecycleCore).
         """
         if self._owns_fs:
             self.fs = None
@@ -100,9 +101,7 @@ class FsspecMixin:
 
     def require_fs(self) -> fsspec.AbstractFileSystem:
         """Ensures a filesystem is available or raises RuntimeError."""
-        with self._state_lock:  # type: ignore[attr-defined]
-            if self._is_closed or self._closing:  # type: ignore[attr-defined]
-                raise RuntimeError(f"{self.__class__.__name__} is closed")
+        self._assert_open()  # type: ignore[attr-defined]
         fs = self._ensure_fs()
         if fs is None:
             raise RuntimeError(

@@ -6,6 +6,7 @@ Demonstrates:
   - is_valid_env_var_name() — safe env var name checking
   - is_valid_identifier() — Python identifier validation
   - is_valid_dotted_identifier() — dotted module path validation
+  - has_dunder_identifier() — spot eval/exec sandbox-escape building blocks
   - is_secure_path() — sandbox path verification with symlink resolution
   - Edge cases and rejection patterns
 """
@@ -17,6 +18,7 @@ from pathlib import Path
 
 from boti.core import is_secure_path
 from boti.core.security import (
+    has_dunder_identifier,
     is_valid_dotted_identifier,
     is_valid_env_var_name,
     is_valid_identifier,
@@ -101,6 +103,27 @@ def example_identifiers() -> None:
     print()
 
 
+def example_dunder_identifiers() -> None:
+    """Reject expressions that reach for dunder attributes before eval()/query().
+
+    Every documented eval/exec sandbox escape goes through a dunder such as
+    ``__class__`` or ``__import__`` (CVE-2024-9880 for pandas ``DataFrame.eval``).
+    """
+    expressions = [
+        ("price * quantity > 100", False),
+        ("name.startswith('a')", False),
+        ("().__class__.__bases__[0].__subclasses__()", True),
+        ("__import__('os').system('id')", True),
+        ("obj.__dict__", True),
+        ("__version", False),  # a leading dunder alone is not a dunder identifier
+    ]
+    for expr, expected in expressions:
+        result = has_dunder_identifier(expr)
+        status = "ok" if result == expected else "UNEXPECTED"
+        print(f"  [{status}] has_dunder_identifier({expr!r:48s}) = {result}")
+    print()
+
+
 def example_secure_path() -> None:
     """Verify path sandboxing with symlink resolution."""
     with tempfile.TemporaryDirectory() as tmp_dir:
@@ -135,6 +158,7 @@ def main() -> None:
     example_validate_env_var_name()
     example_validate_bindings()
     example_identifiers()
+    example_dunder_identifiers()
     example_secure_path()
 
 

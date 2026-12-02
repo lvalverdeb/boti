@@ -54,8 +54,8 @@ class Agent(LifecycleCore):
         self.debug = config.debug
         self._skip_logger = config.skip_logger
 
-        # Logger must be configured before LifecycleCore.__init__() runs,
-        # since it attaches the GC finalizer with self.logger as a captured argument.
+        # Configure the logger first so it exists for everything that follows;
+        # the GC leak finalizer reads it at leak time, not at construction.
         self._configure_logger()
         super().__init__()
 

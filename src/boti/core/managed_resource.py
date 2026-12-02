@@ -51,9 +51,8 @@ class ManagedResource(PickleSecurityMixin, FsspecMixin, LifecycleCore):
         self.debug = config.debug
         self._skip_logger = config.skip_logger
 
-        # Logger must be configured before LifecycleCore.__init__() runs
-        # (reached via the FsspecMixin -> LifecycleCore super() chain), since
-        # it attaches the GC finalizer with self.logger as a captured argument.
+        # Configure the logger first so it exists for everything that follows;
+        # the GC leak finalizer reads it at leak time, not at construction.
         self._configure_logger()
         super().__init__(fs=fs, fs_factory=fs_factory)
         self._warn_if_trusted_unpickle_active()

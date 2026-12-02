@@ -8,7 +8,31 @@ under *Changed*.
 ## [Unreleased]
 
 ### Added
+- `LifecycleCore.closing`: True while a `close()`/`aclose()` is running cleanup (`closed` stays False until cleanup has finished; `_assert_open()` rejects both).
+- `LifecycleCore.cleanup_in_worker_thread` class switch: set it False so `aclose()` runs the `_cleanup()` hooks inline on the calling thread, for resources bound to the thread that created them (a default `sqlite3` connection, for one).
+- `examples/agent_advanced.py`: a supervisor agent owning its workers, a tool-client mixin, `asyncio.Semaphore` back-pressure with a graceful drain, retry stopped by close, memory in a `SecureResource` sandbox with bound logging, and a picklable agent.
+- `examples/lifecycle_hooks_and_cancellation.py`: hook dispatch along the MRO, `closing`, `wait_for`/cancellation, thread-bound resources, `aclose()` from other event loops and leak-warning routing; `has_dunder_identifier()` in `examples/security_extended.py`.
+- `tests/test_examples_run.py` runs every example as a subprocess (marker `examples`; the `profile_*` benchmarks only with `BOTI_RUN_PROFILE_EXAMPLES=1`), so an example that stops working fails CI.
 - `tests/lifecycle/`: a self-contained suite for the close barrier with a Hypothesis state machine of the close protocol, a control run that requires every defect-marked test to fail on the earliest revision (`scripts/lifecycle_control_run.py`), a mutation gate with a reviewed baseline (`scripts/lifecycle_mutation_gate.py`, dependency group `mutation`) and a workflow running it on 3.13 to 3.15 including the free-threaded builds (`.github/workflows/lifecycle.yml`). `pytest-timeout` joins the dev group as a backstop. See `tests/lifecycle/README.md`.
+
+### Changed
+- **`close()` and `aclose()` run every class's own `_cleanup()`/`_acleanup()` hook along the MRO, most-derived first, exactly once per close.** A stub override in the middle of a hierarchy can no longer shadow a base class's hook, overriding `_acleanup()` no longer drops `_cleanup()` (`aclose()` always runs the sync hooks after the async ones), and chaining to `super()` is harmless but unnecessary. The "leaf classes only" rule is gone.
+- **Cleanup failures are always logged with the traceback**, on the module logger `boti.core.lifecycle` when the object has no logger; `debug` no longer gates the traceback. A leaked object with no logger is reported there too, instead of as a `ResourceWarning` that Python hides by default.
+- **After a failed cleanup the leak finalizer stays attached**, so an object whose cleanup raised is reported at garbage collection as leaked.
+- **A hook that raises no longer stops the others:** every `_cleanup()`/`_acleanup()` hook runs, each failure is logged, and the first is re-raised afterwards.
+- **Cancelling `aclose()` interrupts an async hook and skips the async hooks after it, but the sync hooks still run** (the async hooks run in the caller's task, so task-bound resources such as anyio cancel scopes can be exited there, and `wait_for` works). While the sync hooks run in their worker thread the closer keeps waiting through a first cancellation and re-raises it once they finish, ahead of any hook error; a second cancellation abandons the wait, leaving transient state in place for the still-running hook. The leak report counts the cleanup as failed unless every hook ran.
+- `LifecycleCore.__init__` is cooperative (`super().__init__(**kwargs)`), `aclose()` is `@final` like `close()`, `__exit__`/`__aexit__` carry the standard exception types, and `logger` is typed as a small protocol satisfied by `logging.Logger` and `boti.core.Logger`. Assigning `self.logger` at any time (`None` included), deleting it, or defining a plain `logger` attribute on a subclass, reaches both the cleanup error log and the leak warning; a subclass `logger` *property* cannot be read at leak time, so such classes should assign `self.logger` instead. The unused `debug` class attribute is gone (`Agent` and `ManagedResource` still set their own).
+- `LifecycleCore` owns its per-process runtime state for pickling: `_RUNTIME_ATTRS`, `_init_runtime()`, `_state_without_runtime()` and `_restore_state()` replace the attribute lists that `PickleSecurityMixin` and `PicklableLifecycleCoreMixin` kept by hand.
+- Threat model §6 now cites the cross-loop barrier, reentrancy, hook-dispatch and leak-after-failure guarantees with their tests, and lists cancellation of `aclose()` and hook-spawned threads on free-threaded builds as not defended. `FsspecMixin.require_fs()` uses `_assert_open()`; `PickleSecurityMixin.__setstate__` restores through `_restore_state()` and detaches the leak finalizer if a subclass's `_restore_runtime_state()` raises.
+
+### Fixed
+- `aclose()` from event loops in other threads: the first caller succeeded while every other caller hung or raised `RuntimeError` (the barrier was an `asyncio.Lock`, bound to one loop). Waiters now park on a future owned by their own loop and are woken with `call_soon_threadsafe`.
+- A cancelled `aclose()` reported the object closed and released waiters while `_cleanup()` was still running in its worker thread; it now waits for the cleanup to finish, then re-raises the cancellation.
+- A `_release_transient_state()` that raised stranded every waiter in `close()`; the barrier is now always released, the error logged, and it is re-raised only when no cleanup error is already propagating.
+- A reentrant `aclose()`/`close()` from a child task (`asyncio.gather`) or an `asyncio.to_thread` worker inside the hooks deadlocked; reentrancy is now tracked with a context variable that those inherit.
+- A sync `close()` landing on the worker thread that had just run `_cleanup()` for `aclose()` was mistaken for a reentrant call and returned before the close was complete.
+- On free-threaded builds (or with `-X thread_inherit_context=1`), a pool thread spawned while `aclose()` submitted its sync hooks inherited the object's reentrancy token for life, so a later unrelated `close()` landing on it returned early. The job is now submitted from an empty context, with the real context applied to the hooks only.
+- The leak finalizer captured the logger at construction, so a logger assigned after `super().__init__()` was never used for the leak warning.
 
 ## [1.2.0] - 2026-11-07
 

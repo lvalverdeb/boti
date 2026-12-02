@@ -9,6 +9,8 @@ Demonstrates:
   - _restore_runtime_state() hook
 """
 
+import logging
+
 from boti.core import ManagedResource
 from boti.core.models import ResourceConfig
 
@@ -74,23 +76,31 @@ def example_restore_runtime_state() -> None:
 
 
 def example_gc_warning() -> None:
-    """A resource that is GC'd without close emits a warning via weakref.finalize.
+    """A resource that is GC'd without close logs a warning via weakref.finalize.
 
-    With a logger configured the leak is reported through it instead; use
-    ``skip_logger=True`` so the ``ResourceWarning`` path is what we observe here.
+    With a logger configured the leak is reported through it; with
+    ``skip_logger=True`` it goes to the ``boti.core.lifecycle`` logger.
     """
-    import warnings
+    caught: list[str] = []
 
-    with warnings.catch_warnings(record=True) as caught:
-        warnings.simplefilter("always")
+    class Capture(logging.Handler):
+        def emit(self, record: logging.LogRecord) -> None:
+            caught.append(record.getMessage())
+
+    lifecycle_log = logging.getLogger("boti.core.lifecycle")
+    handler = Capture()
+    lifecycle_log.addHandler(handler)
+    try:
         _leaked = SimpleResource(name="leaky", config=ResourceConfig(skip_logger=True))
         _leaked = None  # allow GC
+    finally:
+        lifecycle_log.removeHandler(handler)
 
-        gc_warnings = [w for w in caught if "garbage collected" in str(w.message)]
-        if gc_warnings:
-            print(f"  GC warning issued: {gc_warnings[0].message}")
-        else:
-            print("  (no GC warning — resource was not collected)")
+    gc_warnings = [m for m in caught if "garbage collected" in m]
+    if gc_warnings:
+        print(f"  GC warning issued: {gc_warnings[0]}")
+    else:
+        print("  (no GC warning — resource was not collected)")
     print()
 
 

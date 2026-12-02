@@ -15,10 +15,10 @@ Demonstrates:
     after close)
   - A real async _acleanup() override closing a simulated model session
   - A concurrent multi-agent swarm, closed together via asyncio.gather
-  - A sync-only agent relying on aclose()'s to-thread _cleanup() fallback
-    (the exact scenario a past regression in this codebase broke — see
-    boti/tests/core/test_agent.py and the "leaf classes only" warning on
-    LifecycleCore._cleanup()/_acleanup())
+  - A sync-only agent whose _cleanup() runs in a worker thread under
+    "await aclose()" (the scenario a past regression broke, see
+    tests/core/test_agent.py; aclose() now always runs the sync hooks after
+    the async ones, whatever a subclass overrides)
   - GC leak warning for an agent abandoned without close()
 """
 
@@ -29,7 +29,6 @@ import gc
 import logging
 import random
 import time
-import warnings
 
 from boti.core import Agent
 
@@ -114,7 +113,7 @@ async def example_agent_swarm() -> None:
     print()
 
 
-async def example_sync_only_agent_via_aclose_fallback() -> None:
+async def example_sync_only_agent_under_aclose() -> None:
     """A sync-only agent still works under "await aclose()"."""
     agent = BlockingToolAgent(skip_logger=True)
     agent.call_blocking_tool()
@@ -123,7 +122,7 @@ async def example_sync_only_agent_via_aclose_fallback() -> None:
 
     print(
         f"  closed={agent.closed}, calls={agent.calls}, "
-        f"flushed via to_thread fallback={agent.flushed}"
+        f"flushed from the worker thread={agent.flushed}"
     )
     print()
 
@@ -151,19 +150,30 @@ def example_verbose_and_debug_logging() -> None:
 
 
 def example_gc_warns_on_abandoned_agent() -> None:
-    """An agent that is garbage collected without close() emits a warning,
-    so a forgotten agent in a long-running service is never silent."""
-    with warnings.catch_warnings(record=True) as caught:
-        warnings.simplefilter("always")
+    """An agent that is garbage collected without close() logs a warning,
+    so a forgotten agent in a long-running service is never silent. With
+    ``skip_logger=True`` the warning goes to the ``boti.core.lifecycle`` logger."""
+    caught: list[str] = []
+
+    class Capture(logging.Handler):
+        def emit(self, record: logging.LogRecord) -> None:
+            caught.append(record.getMessage())
+
+    lifecycle_log = logging.getLogger("boti.core.lifecycle")
+    handler = Capture()
+    lifecycle_log.addHandler(handler)
+    try:
         _leaked = EchoLLMAgent("forgotten", skip_logger=True)
         _leaked = None
         gc.collect()
+    finally:
+        lifecycle_log.removeHandler(handler)
 
-        leak_warnings = [w for w in caught if "garbage collected" in str(w.message)]
-        if leak_warnings:
-            print(f"  leak warning issued: {leak_warnings[0].message}")
-        else:
-            print("  (no warning — agent was not collected)")
+    leak_warnings = [m for m in caught if "garbage collected" in m]
+    if leak_warnings:
+        print(f"  leak warning issued: {leak_warnings[0]}")
+    else:
+        print("  (no warning — agent was not collected)")
     print()
 
 
@@ -172,8 +182,8 @@ async def async_main() -> None:
     await example_single_agent_conversation()
     print("=== Concurrent agent swarm ===\n")
     await example_agent_swarm()
-    print("=== Sync-only agent via aclose() fallback ===\n")
-    await example_sync_only_agent_via_aclose_fallback()
+    print("=== Sync-only agent under aclose() ===\n")
+    await example_sync_only_agent_under_aclose()
 
 
 def main() -> None:
