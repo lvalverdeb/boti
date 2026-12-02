@@ -129,31 +129,29 @@ jobs:
           pathlib.Path("examples/_diag_threads.py").write_text(threads_variant)
           PY
           cat /etc/os-release | head -2; uname -r; .venv/bin/python -c "import pyarrow, sys; print(sys.version, pyarrow.__version__)"
-      - name: py-spy
-        run: uv pip install py-spy && .venv/bin/py-spy --version
-      - name: "Hang hunt - baseline, gc, threads, 6 runs each, stacks of a hung run"
+      - name: "Hang hunt v2 - allocator variants, 4 runs each, 20s limit"
         run: |
           set +e
+          ldd --version | head -1; .venv/bin/python -c "import platform,sys; print(platform.libc_ver(), sys.version)"
           hunt() {
-            local label=$1 script=$2 hung=0
-            for i in $(seq 1 6); do
-              .venv/bin/python -X faulthandler "$script" >/dev/null 2>err.txt &
+            local label=$1 hung=0
+            shift
+            for i in $(seq 1 4); do
+              env "$@" .venv/bin/python examples/filesystem_pyarrow.py >/dev/null 2>err.txt &
               local pid=$!
-              for t in $(seq 1 30); do sleep 1; kill -0 $pid 2>/dev/null || break; done
+              for t in $(seq 1 20); do sleep 1; kill -0 $pid 2>/dev/null || break; done
               if kill -0 $pid 2>/dev/null; then
                 hung=$((hung+1))
-                echo "=== $label run $i: pid $pid still alive after 30s"
-                ps -o pid,ppid,stat,wchan:30,cmd -p $pid
-                echo "--- threads (tid state wchan):"
-                for t in /proc/$pid/task/*; do echo "$(basename $t) $(cut -d' ' -f3 $t/stat 2>/dev/null) $(cat $t/wchan 2>/dev/null) $(cat $t/comm 2>/dev/null)"; done
-                echo "--- py-spy --native:"
-                sudo .venv/bin/py-spy dump --pid $pid --native 2>&1 | head -120
+                echo "=== $label run $i: still alive after 20s; threads:"
+                for t in /proc/$pid/task/*; do echo "   $(basename $t) $(cut -d' ' -f3 $t/stat 2>/dev/null) $(cat $t/wchan 2>/dev/null) $(cat $t/comm 2>/dev/null)"; done
+                sudo cat /proc/$pid/task/$pid/stack 2>&1 | head -12
                 kill -9 $pid
               fi
               wait $pid 2>/dev/null
             done
-            echo "RESULT $label hung $hung / 6"
+            echo "RESULT $label hung $hung / 4"
           }
-          hunt BASELINE examples/filesystem_pyarrow.py
-          hunt GC examples/_diag_gc.py
-          hunt THREADS examples/_diag_threads.py
+          hunt BASELINE X=1
+          hunt POOL_SYSTEM ARROW_DEFAULT_MEMORY_POOL=system
+          hunt POOL_MIMALLOC ARROW_DEFAULT_MEMORY_POOL=mimalloc
+          hunt JEMALLOC_NO_BG JE_ARROW_MALLOC_CONF=background_thread:false
