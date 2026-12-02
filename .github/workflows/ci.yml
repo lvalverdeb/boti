@@ -129,29 +129,63 @@ jobs:
           pathlib.Path("examples/_diag_threads.py").write_text(threads_variant)
           PY
           cat /etc/os-release | head -2; uname -r; .venv/bin/python -c "import pyarrow, sys; print(sys.version, pyarrow.__version__)"
-      - name: "Hang hunt v2 - allocator variants, 4 runs each, 20s limit"
+      - name: "Hang hunt v3 - isolate the pattern, gdb dump of one hang"
         run: |
           set +e
-          ldd --version | head -1; .venv/bin/python -c "import platform,sys; print(platform.libc_ver(), sys.version)"
+          sudo apt-get install -y -qq gdb >/dev/null 2>&1 && echo "gdb $(gdb --version | head -1)"
+          cat > /tmp/min_pure.py <<'PY'
+          import pyarrow as pa, pyarrow.parquet as pq
+          from pyarrow.fs import PyFileSystem, FSSpecHandler
+          from fsspec.implementations.memory import MemoryFileSystem
+          fs = PyFileSystem(FSSpecHandler(MemoryFileSystem()))
+          pq.write_table(pa.table({"a": [1, 2]}), "/x/t.parquet", filesystem=fs)
+          print(pq.read_table("/x/t.parquet", filesystem=fs).num_rows)
+          PY
+          cat > /tmp/min_local.py <<'PY'
+          import tempfile, pyarrow as pa, pyarrow.parquet as pq
+          from pyarrow import fs as pafs
+          with tempfile.TemporaryDirectory() as d:
+              pq.write_table(pa.table({"a": [1, 2]}), f"{d}/t.parquet", filesystem=pafs.LocalFileSystem())
+              print(pq.read_table(f"{d}/t.parquet", filesystem=pafs.LocalFileSystem()).num_rows)
+          PY
+          cat > /tmp/min_import.py <<'PY'
+          import pyarrow as pa, pyarrow.parquet as pq
+          print(pa.table({"a": [1]}).num_rows)
+          PY
+          python3 - <<'PY'
+          import pathlib
+          src = pathlib.Path("examples/filesystem_pyarrow.py").read_text()
+          main_body = "    example_local_filesystem()\n    example_memory_fsspec_handler()\n    example_adapter_caching()\n"
+          assert main_body in src
+          pathlib.Path("/tmp/ex_local_only.py").write_text(src.replace(main_body, "    example_local_filesystem()\n"))
+          pathlib.Path("/tmp/ex_memory_only.py").write_text(src.replace(main_body, "    example_memory_fsspec_handler()\n"))
+          pathlib.Path("/tmp/ex_osexit.py").write_text(src.replace(main_body, main_body + "    import os, sys\n    sys.stdout.flush()\n    os._exit(0)\n"))
+          PY
+          dumped=0
           hunt() {
-            local label=$1 hung=0
-            shift
+            local label=$1 script=$2 hung=0
             for i in $(seq 1 4); do
-              env "$@" .venv/bin/python examples/filesystem_pyarrow.py >/dev/null 2>err.txt &
+              PYTHONPATH=src .venv/bin/python "$script" >/dev/null 2>err.txt &
               local pid=$!
               for t in $(seq 1 20); do sleep 1; kill -0 $pid 2>/dev/null || break; done
               if kill -0 $pid 2>/dev/null; then
                 hung=$((hung+1))
-                echo "=== $label run $i: still alive after 20s; threads:"
-                for t in /proc/$pid/task/*; do echo "   $(basename $t) $(cut -d' ' -f3 $t/stat 2>/dev/null) $(cat $t/wchan 2>/dev/null) $(cat $t/comm 2>/dev/null)"; done
-                sudo cat /proc/$pid/task/$pid/stack 2>&1 | head -12
+                echo "=== $label run $i: still alive after 20s"
+                if [ $dumped -eq 0 ] && command -v gdb >/dev/null; then
+                  dumped=1
+                  echo "--- gdb thread apply all bt 14 (first hang: $label)"
+                  sudo gdb -p $pid -batch -ex "thread apply all bt 14" 2>&1 | grep -v "^\[New LWP\|^Reading symbols\|^warning\|^Using host\|^\[Thread debugging\|^0x.* in ?? ()$" | head -140
+                fi
                 kill -9 $pid
               fi
               wait $pid 2>/dev/null
             done
             echo "RESULT $label hung $hung / 4"
           }
-          hunt BASELINE X=1
-          hunt POOL_SYSTEM ARROW_DEFAULT_MEMORY_POOL=system
-          hunt POOL_MIMALLOC ARROW_DEFAULT_MEMORY_POOL=mimalloc
-          hunt JEMALLOC_NO_BG JE_ARROW_MALLOC_CONF=background_thread:false
+          hunt BASELINE examples/filesystem_pyarrow.py
+          hunt MIN_PURE /tmp/min_pure.py
+          hunt MIN_LOCAL /tmp/min_local.py
+          hunt MIN_IMPORT /tmp/min_import.py
+          hunt EX_LOCAL_ONLY /tmp/ex_local_only.py
+          hunt EX_MEMORY_ONLY /tmp/ex_memory_only.py
+          hunt EX_OSEXIT /tmp/ex_osexit.py
