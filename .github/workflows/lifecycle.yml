@@ -1,0 +1,111 @@
+name: LifecycleCore
+
+# The close barrier in src/boti/core/lifecycle.py has its own suite
+# (tests/lifecycle, see tests/lifecycle/README.md): example tests, a Hypothesis
+# state machine, a control run against the earliest revision (every
+# defect-marked test must fail there) and a mutation gate. Concurrency bugs
+# here have depended on the interpreter build, so the suite and the control
+# run execute on every supported Python including the free-threaded builds.
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "src/boti/core/lifecycle.py"
+      - "src/boti/core/lifecycle_pickle.py"
+      - "tests/lifecycle/**"
+      - "scripts/lifecycle_*.py"
+      - "scripts/_control_swap.py"
+      - ".github/workflows/lifecycle.yml"
+      - "pyproject.toml"
+      - "uv.lock"
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  suite:
+    name: Suite + control (Python ${{ matrix.python }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Full install: boti and all its dependencies, the suite imports
+          # boti.core.lifecycle like any consumer.
+          - { python: "3.13", mode: full, free_threaded: "0" }
+          - { python: "3.14", mode: full, free_threaded: "0" }
+          - { python: "3.14t", mode: full, free_threaded: "1" }
+          # pyarrow 23 (pinned <24 in pyproject) ships no CPython 3.15 wheels
+          # and fails to build from source, so these jobs install only the
+          # test tools and drive the module by file path. Switch them to
+          # `mode: full` once the pyarrow pin admits a release with 3.15 wheels
+          # (pyarrow 26 has them).
+          - { python: "3.15", mode: lite, free_threaded: "0" }
+          - { python: "3.15t", mode: lite, free_threaded: "1" }
+    env:
+      HYPOTHESIS_PROFILE: ci
+      BOTI_EXPECT_FREE_THREADED: ${{ matrix.free_threaded }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0 # the control run reads the earliest revision from history
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5.4.2
+        with:
+          enable-cache: true
+
+      - name: Set up Python ${{ matrix.python }}
+        run: uv python install ${{ matrix.python }}
+
+      - name: Install (full)
+        if: matrix.mode == 'full'
+        run: uv sync --locked --group dev --python ${{ matrix.python }}
+
+      - name: Install (test tools only)
+        if: matrix.mode == 'lite'
+        run: |
+          uv venv --python ${{ matrix.python }} .venv
+          uv pip install --python .venv/bin/python pytest pytest-asyncio hypothesis pytest-timeout
+          echo "BOTI_LIFECYCLE_IMPL=src/boti/core/lifecycle.py" >> "$GITHUB_ENV"
+          echo "LIFECYCLE_PYTEST_ARGS=--confcutdir=tests/lifecycle" >> "$GITHUB_ENV"
+
+      - name: Interpreter really is what the job claims
+        run: |
+          .venv/bin/python - <<'PY'
+          import os, sys
+          gil = sys._is_gil_enabled()
+          print(sys.version, "GIL enabled:", gil)
+          assert gil == (os.environ["BOTI_EXPECT_FREE_THREADED"] == "0"), "wrong interpreter build"
+          PY
+
+      - name: Lifecycle suite
+        run: .venv/bin/python -m pytest tests/lifecycle $LIFECYCLE_PYTEST_ARGS -p no:cacheprovider --timeout=120
+
+      - name: Control run (defect tests must fail on the earliest revision)
+        run: .venv/bin/python scripts/lifecycle_control_run.py
+
+  mutation:
+    name: Mutation gate (Python 3.13)
+    # Measures the tests, not the interpreter: one version is enough.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5.4.2
+        with:
+          enable-cache: true
+
+      - name: Set up Python 3.13
+        run: uv python install 3.13
+
+      - name: Install dependencies
+        run: uv sync --locked --group dev --group mutation
+
+      - name: Mutation gate
+        env:
+          HYPOTHESIS_PROFILE: ci
+          BOTI_LIFECYCLE_EXAMPLES: "15"
+        run: uv run python scripts/lifecycle_mutation_gate.py

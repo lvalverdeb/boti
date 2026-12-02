@@ -7,6 +7,9 @@ under *Changed*.
 
 ## [Unreleased]
 
+### Added
+- `tests/lifecycle/`: a self-contained suite for the close barrier with a Hypothesis state machine of the close protocol, a control run that requires every defect-marked test to fail on the earliest revision (`scripts/lifecycle_control_run.py`), a mutation gate with a reviewed baseline (`scripts/lifecycle_mutation_gate.py`, dependency group `mutation`) and a workflow running it on 3.13 to 3.15 including the free-threaded builds (`.github/workflows/lifecycle.yml`). `pytest-timeout` joins the dev group as a backstop. See `tests/lifecycle/README.md`.
+
 ## [1.2.0] - 2026-11-07
 
 ### Added

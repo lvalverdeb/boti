@@ -1,0 +1,106 @@
+# Surviving mutants of src/boti/core/lifecycle.py reviewed as equivalent.
+# scripts/lifecycle_mutation_gate.py fails on any survivor not listed here.
+# Each entry says why the mutant cannot change observable behaviour. Never add
+# an entry to make a run pass: a survivor that is not equivalent needs a test.
+# Names come from mutmut and shift when the function they are in is edited;
+# re-review the function's survivors after such an edit.
+
+[[equivalent]]
+name = "boti.core.lifecycle.x__once_per_close__mutmut_6"
+reason = "_ONCE_WRAPPED is tested with hasattr(); the marker's value (True/None) is never read"
+
+[[equivalent]]
+name = "boti.core.lifecycle.x__once_per_close__mutmut_10"
+reason = "_ONCE_WRAPPED is tested with hasattr(); the marker's value (True/False) is never read"
+
+[[equivalent]]
+name = "boti.core.lifecycle.xǁLifecycleCoreǁ__init_subclass____mutmut_1"
+reason = "'or'->'and' stops skipping LifecycleCore/object: LifecycleCore's own no-op hooks get wrapped, object has neither logger nor hooks; wrapping a no-op is unobservable"
+
+[[equivalent]]
+name = "boti.core.lifecycle.xǁLifecycleCoreǁ__init_subclass____mutmut_4"
+reason = "'continue'->'break' skips classes after LifecycleCore in the MRO; their logger and hooks are shadowed by LifecycleCore's own definitions (whose no-op hooks never chain to super()), so neither the rewrap nor the once guard can be observed there"
+
+[[equivalent]]
+name = "boti.core.lifecycle.xǁLifecycleCoreǁ__init_subclass____mutmut_29"
+reason = "hasattr(None, ...) is always False, so hooks are re-wrapped at every subclass definition; the once guard keys on the inner callable, nesting wrappers runs the hook once either way"
+
+[[equivalent]]
+name = "boti.core.lifecycle.xǁLifecycleCoreǁ_await_despite_cancellation__mutmut_21"
+reason = "typing.cast() is a no-op at runtime; the first argument is never evaluated for behaviour"
+
+[[equivalent]]
+name = "boti.core.lifecycle.xǁLifecycleCoreǁ_detach_finalizer__mutmut_6"
+reason = "getattr() without default: _finalizer is set by _init_runtime() before any code path can reach _detach_finalizer()"
+
+[[equivalent]]
+name = "boti.core.lifecycle.xǁLifecycleCoreǁ_detach_finalizer__mutmut_9"
+reason = "'and'->'or' only differs when _finalizer is None, and _detach_finalizer() is only reached from _finish_close(), which runs on an object whose finalizer was attached (a restored closed object never enters the barrier)"
+
+[[equivalent]]
+name = "boti.core.lifecycle.xǁLifecycleCoreǁ_detach_finalizer__mutmut_11"
+reason = "contextlib.suppress(None) only differs when finalize.detach() raises, which it never does"
+
+[[equivalent]]
+name = "boti.core.lifecycle.xǁLifecycleCoreǁ_finish_close__mutmut_1"
+reason = "the initial value of 'waiters' is always overwritten under the lock before the finally block reads it; taking the lock cannot raise"
+
+[[equivalent]]
+name = "boti.core.lifecycle.xǁLifecycleCoreǁ_finish_close__mutmut_6"
+reason = "_closing_loop is only consulted while _closing is True, and _finish_close() clears _closing in the same locked block; '' instead of None after a close is unobservable (and stripped from pickles)"
+
+[[equivalent]]
+name = "boti.core.lifecycle.xǁLifecycleCoreǁ_init_runtime__mutmut_4"
+reason = "an initial _closing_loop of '' instead of None: the deadlock check compares it with 'is' to the running loop and can never match, exactly as None cannot; the refusal is raised only after aclose() stored a real loop"
+
+[[equivalent]]
+name = "boti.core.lifecycle.xǁLifecycleCoreǁ_init_runtime__mutmut_9"
+reason = "_cleanup_abandoned is only used as a truth value; None and False are both false"
+
+[[equivalent]]
+name = "boti.core.lifecycle.xǁLifecycleCoreǁ_init_runtime__mutmut_13"
+reason = "the initial _finalizer placeholder is overwritten by _attach_finalizer() in __init__ and _restore_state() before any read"
+
+[[equivalent]]
+name = "boti.core.lifecycle.xǁLifecycleCoreǁ_own_hooks__mutmut_2"
+reason = "function.__get__(instance, owner) ignores owner when instance is given; passing None binds the same method"
+
+[[equivalent]]
+name = "boti.core.lifecycle.xǁLifecycleCoreǁ_own_hooks__mutmut_4"
+reason = "function.__get__(instance) with the owner omitted binds the same method"
+
+[[equivalent]]
+name = "boti.core.lifecycle.xǁLifecycleCoreǁ_raise_if_barrier_wait_would_deadlock__mutmut_5"
+reason = "wording of the RuntimeError message; the suite checks the parts a user acts on ('await aclose'), not the prose"
+
+[[equivalent]]
+name = "boti.core.lifecycle.xǁLifecycleCoreǁ_raise_if_barrier_wait_would_deadlock__mutmut_6"
+reason = "wording (case) of the RuntimeError message"
+
+[[equivalent]]
+name = "boti.core.lifecycle.xǁLifecycleCoreǁ_raise_if_barrier_wait_would_deadlock__mutmut_7"
+reason = "wording of the RuntimeError message"
+
+[[equivalent]]
+name = "boti.core.lifecycle.xǁLifecycleCoreǁ_raise_if_barrier_wait_would_deadlock__mutmut_9"
+reason = "wording of the RuntimeError message"
+
+[[equivalent]]
+name = "boti.core.lifecycle.xǁLifecycleCoreǁ_raise_if_barrier_wait_would_deadlock__mutmut_10"
+reason = "wording (case) of the RuntimeError message"
+
+[[equivalent]]
+name = "boti.core.lifecycle.xǁLifecycleCoreǁ_run_acleanup_hooks__mutmut_16"
+reason = "cleanup_failed is only used as a truth value by _finish_close() and _warn_leak(); None and False are both false"
+
+[[equivalent]]
+name = "boti.core.lifecycle.xǁLifecycleCoreǁ_state_without_runtime__mutmut_4"
+reason = "dict.pop() without default only differs when a runtime attribute is missing from __dict__; _init_runtime() sets every _RUNTIME_ATTRS entry and they are never deleted"
+
+[[equivalent]]
+name = "boti.core.lifecycle.xǁLifecycleCoreǁ_warn_leak__mutmut_17"
+reason = "contextlib.suppress(None) in the last-resort branch only differs when the module logger itself raises, which the suite cannot provoke without breaking logging"
+
+[[equivalent]]
+name = "boti.core.lifecycle.xǁ_LeakStateǁ__init____mutmut_2"
+reason = "cleanup_failed is only used as a truth value; None and False are both false"

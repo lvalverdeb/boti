@@ -56,8 +56,15 @@ dev = [
     "mypy>=1.14.0,<2.0.0",
     # property-based tests (tests/*_props.py); profiles in tests/conftest.py
     "hypothesis>=6.100,<7",
+    # backstop for tests/lifecycle: every wait there already fails at its own deadline
+    "pytest-timeout>=2.3,<3",
     # examples/filesystem_supported_backends.py instantiates a real S3FileSystem
     "s3fs>=2026.3.0,<2027.0.0",
+]
+
+# Mutation testing of the close barrier: scripts/lifecycle_mutation_gate.py
+mutation = [
+    "mutmut>=3.10,<4",
 ]
 
 [tool.setuptools]
@@ -84,6 +91,14 @@ markers = [
 filterwarnings = [
     "ignore::DeprecationWarning:sqlite3",
 ]
+
+# Mutation gate for the close barrier only; see tests/lifecycle/README.md.
+# The gate script compares the survivors with tests/lifecycle/mutation_baseline.toml.
+[tool.mutmut]
+source_paths = ["src/boti/core/lifecycle.py"]
+also_copy = ["src/boti"]
+pytest_add_cli_args_test_selection = ["tests/lifecycle", "--confcutdir=tests/lifecycle"]
+pytest_add_cli_args = ["-p", "no:cacheprovider", "--timeout=60"]
 
 [tool.coverage.run]
 source = ["src/boti"]
