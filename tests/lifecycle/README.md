@@ -145,6 +145,19 @@ really run without the GIL after the module and its dependencies are
 imported. The mutation gate runs on 3.13 only: it measures the tests, not
 the interpreter.
 
+## The older tests
+
+`tests/core/test_lifecycle_core.py` and `tests/core/test_lifecycle_pickle.py`
+and the close-barrier section of `tests/core/test_lifecycle.py` were measured
+against this suite before being removed: together they killed no mutant this
+suite misses (84.5% against 92.7%), and every behaviour they checked has a
+test here that fails on the control revision or kills a mutant. The one
+assertion they made that this suite lacked, that async hooks run in the
+caller's task, moved into `test_worker_thread.py`. `tests/core/test_lifecycle.py`
+keeps the `ManagedResource` and `FsspecMixin` tests, and
+`tests/core/test_agent.py` the `Agent` ones: they test those classes, not the
+barrier.
+
 ## Running it
 
 ```sh

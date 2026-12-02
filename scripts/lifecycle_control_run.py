@@ -36,9 +36,7 @@ ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_REV = "e0d7e54"
 NEW_SUITE = ["tests/lifecycle"]
 EXISTING = [
-    "tests/core/test_lifecycle_core.py",
     "tests/core/test_lifecycle.py",
-    "tests/core/test_lifecycle_pickle.py",
     "tests/core/test_agent.py",
 ]
 BASE_ARGS = ["-p", "no:cacheprovider", "-q", "--no-header"]

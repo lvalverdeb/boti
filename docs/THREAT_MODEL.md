@@ -234,7 +234,7 @@ to an ancestor of a root.
 - Runtime-only state (locks, logger, filesystem handles, factories) is never
   serialised —
   `tests/core/test_lifecycle.py::test_managed_resource_pickle_strips_runtime_only_logger_and_fs_factory`,
-  `tests/core/test_lifecycle_pickle.py::test_getstate_strips_lifecyclecore_locks_and_events`.
+  `tests/lifecycle/test_pickle.py::test_state_without_runtime_strips_every_runtime_attribute`.
 
 **Explicitly not defended**
 
@@ -290,8 +290,8 @@ to an ancestor of a root.
 
 - `close()` is a barrier: the first caller runs cleanup, concurrent callers
   wait for it, a reentrant call from the closer's own cleanup returns —
-  `tests/core/test_lifecycle.py::test_concurrent_close_waits_for_cleanup`,
-  `tests/core/test_lifecycle.py::test_reentrant_close_from_cleanup_does_not_deadlock`,
+  `tests/lifecycle/test_barrier.py::test_sync_callers_from_other_threads_return_after_cleanup_finished`,
+  `tests/lifecycle/test_barrier.py::test_close_from_inside_the_sync_hook_returns`,
   `tests/core/test_lifecycle.py::test_managed_resource_close_idempotency`.
 - A filesystem is never attached to a closed resource —
   `tests/core/test_lifecycle.py::test_close_during_fs_factory_discards_filesystem`,
