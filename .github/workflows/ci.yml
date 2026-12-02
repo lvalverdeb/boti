@@ -129,12 +129,31 @@ jobs:
           pathlib.Path("examples/_diag_threads.py").write_text(threads_variant)
           PY
           cat /etc/os-release | head -2; uname -r; .venv/bin/python -c "import pyarrow, sys; print(sys.version, pyarrow.__version__)"
-      - name: Baseline x12
+      - name: py-spy
+        run: uv pip install py-spy && .venv/bin/py-spy --version
+      - name: Hang hunt (baseline, gc, threads: 6 runs each; dump stacks of a hung run)
         run: |
-          hung=0; for i in $(seq 1 12); do timeout -s ABRT 40 .venv/bin/python -X faulthandler examples/filesystem_pyarrow.py >/dev/null 2>err.txt; rc=$?; if [ $rc -ne 0 ]; then hung=$((hung+1)); echo "run $i exit $rc; stderr tail:"; tail -15 err.txt; fi; done; echo "BASELINE hung $hung / 12"
-      - name: gc.collect before exit x12
-        run: |
-          hung=0; for i in $(seq 1 12); do timeout -s ABRT 40 .venv/bin/python -X faulthandler examples/_diag_gc.py >/dev/null 2>err.txt; rc=$?; if [ $rc -ne 0 ]; then hung=$((hung+1)); echo "run $i exit $rc; stderr tail:"; tail -15 err.txt; fi; done; echo "GC hung $hung / 12"
-      - name: single io/cpu thread x12
-        run: |
-          hung=0; for i in $(seq 1 12); do timeout -s ABRT 40 .venv/bin/python -X faulthandler examples/_diag_threads.py >/dev/null 2>err.txt; rc=$?; if [ $rc -ne 0 ]; then hung=$((hung+1)); echo "run $i exit $rc; stderr tail:"; tail -15 err.txt; fi; done; echo "THREADS hung $hung / 12"
+          set +e
+          hunt() {
+            local label=$1 script=$2 hung=0
+            for i in $(seq 1 6); do
+              .venv/bin/python -X faulthandler "$script" >/dev/null 2>err.txt &
+              local pid=$!
+              for t in $(seq 1 30); do sleep 1; kill -0 $pid 2>/dev/null || break; done
+              if kill -0 $pid 2>/dev/null; then
+                hung=$((hung+1))
+                echo "=== $label run $i: pid $pid still alive after 30s"
+                ps -o pid,ppid,stat,wchan:30,cmd -p $pid
+                echo "--- threads (tid state wchan):"
+                for t in /proc/$pid/task/*; do echo "$(basename $t) $(cut -d' ' -f3 $t/stat 2>/dev/null) $(cat $t/wchan 2>/dev/null) $(cat $t/comm 2>/dev/null)"; done
+                echo "--- py-spy --native:"
+                sudo .venv/bin/py-spy dump --pid $pid --native 2>&1 | head -120
+                kill -9 $pid
+              fi
+              wait $pid 2>/dev/null
+            done
+            echo "RESULT $label hung $hung / 6"
+          }
+          hunt BASELINE examples/filesystem_pyarrow.py
+          hunt GC examples/_diag_gc.py
+          hunt THREADS examples/_diag_threads.py
